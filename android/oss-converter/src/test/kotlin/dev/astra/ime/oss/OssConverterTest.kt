@@ -263,6 +263,109 @@ class OssConverterTest {
         assertTrue("今日はAMEです" in b.candidates)
     }
 
+    /**
+     * かさのわすれもの: alone 傘 (4000) beats か+さ (2500/3000 + 300 + 3000). Learned か→化 and さ→差 together made
+     * 化差の忘れ物 the best path and dropped 傘 (seen with the shipped Mozc-UT dictionary); each alone never did.
+     */
+    private fun kasaConverter(): OssConverter {
+        val rows = listOf(
+            "かさ\t1\t1\t4000\t傘", "か\t1\t1\t2500\t蚊", "か\t1\t1\t3000\t化", "さ\t1\t1\t3000\t差",
+            "の\t2\t2\t1000\tの", "わすれもの\t1\t1\t3000\t忘れ物", "わすれもの\t1\t1\t3200\t忘れもの",
+        )
+        val dir = temp.root.toPath().resolve("kasa")
+        val built = temp.root.toPath().resolve("kasa-out")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(MozcFixture.write(dir, dictionary00 = rows), includeSuffix = true), built)
+        return OssConverter(OssResources.load(built))
+    }
+
+    private fun learnedKaSa(bonus: Int, version: Long = 1) =
+        UserWords(version, mapOf("か" to mapOf("化" to bonus), "さ" to mapOf("差" to bonus)), emptyMap())
+
+    @Test
+    fun learnedOneKanaWordsInsideALongerRunDoNotSplitALongerWord() {
+        val c = kasaConverter()
+        val text = "かさのわすれもの"
+        val expected = listOf(
+            Span(0, 2, "かさ", "傘", Span.Kind.WORD), Span(2, 3, "の", "の", Span.Kind.WORD),
+            Span(3, 8, "わすれもの", "忘れ物", Span.Kind.WORD),
+        )
+        for (user in listOf(null, learnedKaSa(1500), learnedKaSa(2400, 2))) {
+            for (correction in listOf(null, EditPenalties().scaled(2.0), EditPenalties())) {
+                val r = c.convert(text, limit = 20, correction = correction, user = user)
+                assertEquals(r.candidates.toString(), "傘の忘れ物", r.candidates.first())
+                assertEquals(text, r.readings.first())
+                assertEquals(expected, r.spans.first())
+                assertEquals(listOf(Word("かさ", "傘"), Word("の", "の"), Word("わすれもの", "忘れ物")), r.words.first())
+                assertAligned(text, r)
+            }
+        }
+        // The exact panel's segmented path is personalized the same way.
+        val exact = c.exactCandidates(text, learnedKaSa(2400))!!
+        assertEquals("傘の忘れ物", exact.candidates.first().surface)
+        assertEquals(expected, exact.candidates.first().spans)
+    }
+
+    @Test
+    fun aOneKanaWordLearnedAloneStillWinsAlone() {
+        val c = kasaConverter()
+        assertEquals("蚊", c.convert("か", limit = 5).candidates.first())
+        val user = learnedKaSa(1500)
+        // Typed alone, or a 区切り part of one kana (converted on its own), and a kana run of one between other text.
+        assertEquals("化", c.convert("か", limit = 5, user = user).candidates.first())
+        assertEquals("化", c.convert("か", limit = 5, correction = EditPenalties().scaled(2.0), user = user).candidates.first())
+        assertEquals("化。", c.convert("か。", limit = 5, user = user).candidates.first())
+        assertEquals(Span(0, 1, "か", "化", Span.Kind.WORD), c.convert("か", limit = 5, user = user).spans.first()!!.single())
+        assertEquals("化", c.exactCandidates("か", user)!!.candidates.first().surface)
+        // Inside a longer run it gets no bonus: 蚊 stays the dictionary's choice, 化 a variant.
+        val inRun = c.convert("かの", limit = 10, user = user)
+        assertEquals("蚊の", inRun.candidates.first())
+        assertTrue("化の" in inRun.candidates)
+    }
+
+    @Test
+    fun registeredAndLongerLearnedWordsStillCountInsideARun() {
+        val c = kasaConverter()
+        val text = "かさのわすれもの"
+        // A registered one-kana spelling the dictionary has (さ→差), as LearningStore builds it: an addition and a bonus.
+        val registered = UserWords(1, mapOf("さ" to mapOf("差" to 2500)), mapOf("さ" to listOf(AddedWord("差", 3000, 1))))
+        assertEquals("蚊差の忘れ物", c.convert(text, limit = 10, user = registered).candidates.first())
+        // A registered one-kana spelling the dictionary lacks.
+        val added = UserWords(2, mapOf("さ" to mapOf("SA" to 2500)), mapOf("さ" to listOf(AddedWord("SA", 3000, 1))))
+        val r = c.convert(text, limit = 10, user = added)
+        assertEquals("蚊SAの忘れ物", r.candidates.first())
+        assertEquals(Span(1, 2, "さ", "SA", Span.Kind.WORD), r.spans.first()!![1])
+        // A learned multi-kana word keeps its bonus inside a longer run, also next to the restricted one-kana words.
+        val longer = UserWords(3, mapOf("わすれもの" to mapOf("忘れもの" to 1500)), emptyMap())
+        assertEquals("傘の忘れもの", c.convert(text, limit = 10, user = longer).candidates.first())
+        val both = UserWords(4, mapOf("か" to mapOf("化" to 2400), "さ" to mapOf("差" to 2400), "わすれもの" to mapOf("忘れもの" to 1500)), emptyMap())
+        assertEquals("傘の忘れもの", c.convert(text, limit = 10, user = both).candidates.first())
+    }
+
+    @Test
+    fun countedWordsFollowTheTypedSpanAndTheKanaRun() {
+        val user = UserWords(
+            1,
+            mapOf("か" to mapOf("化" to 1500), "さ" to mapOf("差" to 2500), "かさ" to mapOf("笠" to 1500)),
+            mapOf("さ" to listOf(AddedWord("差", 3000, 1))),
+        )
+        val ka = Word("か", "化")
+        val sa = Word("さ", "差")
+        fun word(start: Int, end: Int, w: Word) = Span(start, end, w.reading, w.surface, Span.Kind.WORD)
+        // か alone, and か as a whole run between non-kana text: counted.
+        assertEquals(listOf(ka), user.countedWords("か", listOf(ka), listOf(word(0, 1, ka))))
+        assertEquals(listOf(ka), user.countedWords("aか。", listOf(ka), listOf(Span(0, 1, "a", "a", Span.Kind.PASSTHROUGH), word(1, 2, ka), Span(2, 3, "。", "。", Span.Kind.PASSTHROUGH))))
+        // Inside かさ: only the registered さ→差 counts; the longer word always does.
+        assertEquals(listOf(sa), user.countedWords("かさ", listOf(ka, sa), listOf(word(0, 1, ka), word(1, 2, sa))))
+        assertEquals(listOf(Word("かさ", "笠")), user.countedWords("かさ", listOf(Word("かさ", "笠")), listOf(word(0, 2, Word("かさ", "笠")))))
+        // Unknown alignment: a one-kana word is not taken as standalone.
+        assertEquals(listOf(sa), user.countedWords("か", listOf(ka, sa), null))
+        assertEquals(1500, user.bonus("か", "化", standalone = true))
+        assertEquals(0, user.bonus("か", "化", standalone = false))
+        assertEquals(2500, user.bonus("さ", "差", standalone = false))
+        // The plain lookup (what LearningStore stores) is unchanged.
+        assertEquals(1500, user.bonus("か", "化"))
+    }
+
     @Test
     fun englishSpellingsCopyTheKatakanaEntryAndRankAfterIt() {
         val src = temp.root.toPath().resolve("mozc")

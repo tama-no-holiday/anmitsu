@@ -260,6 +260,7 @@ class OssConverter internal constructor(
     /**
      * Applies [user] to a lattice over [reading]: learned dictionary words get cheaper, and user words that are
      * not in the dictionary are added (POS and cost from [UserWords]). Upstream nodes are replaced, not mutated.
+     * [reading] is one whole kana run, so a node spanning all of it is standalone ([UserWords.counts]).
      */
     private fun personalize(graph: List<MutableList<MutableList<Node>>>, reading: String, user: UserWords) {
         if (user.isEmpty) return
@@ -268,7 +269,7 @@ class OssConverter internal constructor(
                 for (k in list.indices) {
                     val node = list[k]
                     if (node.key == "EOS" && node.tango == "EOS") continue
-                    val bonus = user.bonus(node.key, node.tango)
+                    val bonus = user.bonus(node.key, node.tango, standalone = node.sPos == 0 && node.len.toInt() == reading.length)
                     if (bonus <= 0) continue
                     val cost = node.wcost - bonus
                     list[k] = node.copy(score = cost, f = cost, g = cost, wcost = cost, totalCost = Int.MAX_VALUE, prev = null, next = null)

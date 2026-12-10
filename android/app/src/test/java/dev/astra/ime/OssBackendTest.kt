@@ -5,12 +5,15 @@ import dev.astra.ime.core.CandidateClass
 import dev.astra.ime.core.CandidateGroups
 import dev.astra.ime.core.Segment
 import dev.astra.ime.core.SegmentKind
+import dev.astra.ime.oss.AddedWord
 import dev.astra.ime.oss.EditPenalties
 import dev.astra.ime.oss.MappedDictionary
 import dev.astra.ime.oss.MozcInputs
 import dev.astra.ime.oss.OssConverter
 import dev.astra.ime.oss.OssDictionaryBuilder
 import dev.astra.ime.oss.OssResources
+import dev.astra.ime.oss.UserWords
+import dev.astra.ime.oss.Word
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -134,6 +137,37 @@ class OssBackendTest {
         val final = ConversionWorker.withLiteralChoices(text, judged, order.map { converted.words[it] }).first.map { it.surface }
         assertTrue(text in final)
         assertTrue(final.indexOf("キョウハアメ") <= dev.astra.ime.core.LiteralChoices.KATAKANA_SLOT)
+    }
+
+    /** The zenz judge rewards learned words under the lattice's rule: a one-kana word counts alone, not inside a run. */
+    @Test
+    fun theJudgeCountsLearnedOneKanaWordsOnlyWhereTheLatticeDoes() {
+        val src = temp.newFolder("kana").toPath()
+        fun write(name: String, lines: List<String>) =
+            Files.write(src.resolve(name), lines.joinToString("") { "$it\n" }.toByteArray(Charsets.UTF_8))
+        write("id.def", listOf("0 BOS/EOS", "1 名詞", "2 助詞"))
+        write("connection_single_column.txt", listOf("3", "0", "100", "900", "0", "300", "-100", "0", "50", "900"))
+        write("dictionary00.txt", listOf("か\t1\t1\t2500\t蚊", "か\t1\t1\t3000\t化", "の\t2\t2\t1000\tの"))
+        for (i in 1..9) write("dictionary%02d.txt".format(i), emptyList())
+        val out = temp.root.toPath().resolve("kana-compiled")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(src, includeSuffix = false), out)
+        val converter = OssConverter(OssResources.load(out))
+        // Prefers 蚊 by 1.5 nats: a learned word (3) outweighs it even one rank (1) lower; the rank alone does not.
+        val judge = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { _, _, list -> FloatArray(list.size) { if (list[it].startsWith("蚊")) 1.5f else 0f } }
+        val learned = UserWords(1, mapOf("か" to mapOf("化" to 1500)), emptyMap())
+        val strong = { w: Word -> w == Word("か", "化") }
+        // Alone: the lattice puts 化 first and the judge's learned weight keeps it there.
+        assertEquals("化", OssBackend.convertOrNull(converter, "か", 10, zenz = judge, user = learned)!!.candidates.first().surface)
+        assertEquals("蚊", OssBackend.convertOrNull(converter, "か", 10, zenz = judge)!!.candidates.first().surface)
+        // Inside かの neither the lattice nor the judge rewards it, with or without context-first ordering.
+        for ((context, external) in listOf("" to false, "夏の" to true)) {
+            val inRun = OssBackend.convertOrNull(converter, "かの", 10, zenz = judge, user = learned, leftContext = context, external = external, strong = strong)!!
+            assertEquals(context, "蚊の", inRun.candidates.first().surface)
+            assertTrue(inRun.candidates.any { it.surface == "化の" })
+        }
+        // A registered one-kana word (an addition too, as LearningStore builds it) still counts inside the run.
+        val registered = UserWords(2, mapOf("か" to mapOf("化" to 300)), mapOf("か" to listOf(AddedWord("化", 3000, 1))))
+        assertEquals("化の", OssBackend.convertOrNull(converter, "かの", 10, zenz = judge, user = registered)!!.candidates.first().surface)
     }
 
     @Test

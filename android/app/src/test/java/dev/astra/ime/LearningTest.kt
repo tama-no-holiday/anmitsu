@@ -88,6 +88,27 @@ class LearningTest {
     }
 
     @Test
+    fun storedOneKanaWordsCountAloneAndRegisteredOnesEverywhere() {
+        // A words.tsv as older versions wrote it (no provenance): read unchanged, nothing migrated.
+        val file = java.io.File(temp.root, "words.tsv")
+        file.writeText("か\t化\t3\t1\nさ\t差\t3\t2\nかさ\t笠\t1\t3\n", Charsets.UTF_8)
+        val s = store()
+        val user = s.snapshot().user
+        assertEquals(LearningStore.LATEST_BONUS + 2 * LearningStore.PER_COUNT_BONUS, user.bonus("か", "化"))
+        assertEquals(user.bonus("か", "化"), user.bonus("か", "化", standalone = true))
+        assertEquals(0, user.bonus("か", "化", standalone = false))
+        assertEquals(LearningStore.LATEST_BONUS, user.bonus("かさ", "笠", standalone = false))
+        // Registered one-kana spellings, one the dictionary has (差) and one it lacks, count inside a longer run too.
+        s.register("さ", "差")
+        s.register("さ", "SA")
+        val registered = s.snapshot().user
+        assertEquals(LearningStore.REGISTERED_BONUS, registered.bonus("さ", "差", standalone = false))
+        assertEquals(LearningStore.REGISTERED_BONUS, registered.bonus("さ", "SA", standalone = false))
+        assertEquals(0, registered.bonus("か", "化", standalone = false))
+        assertEquals("か\t化\t3\t1\nさ\t差\t3\t2\nかさ\t笠\t1\t3\n", file.readText(Charsets.UTF_8))
+    }
+
+    @Test
     fun phrasesComeFirstForTheSameReadingAndPredictLongerOnes() {
         val s = store()
         s.learn("ぼーるうった", "ボール打った", emptyList())

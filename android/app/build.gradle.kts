@@ -14,8 +14,9 @@ android {
         applicationId = "io.github.tama_no_holiday.anmitsu"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        // 1.0.1: 38 is above both earlier builds under this applicationId and signer (versionCode 1 and 37).
+        versionCode = 38
+        versionName = "1.0.1"
     }
     buildTypes {
         // No signing config: assembleRelease gives app-release-unsigned.apk; the user signs it with their own key.

@@ -93,7 +93,7 @@ internal object OssBackend {
 
     /**
      * As [candidatesOrNull], with on-device learning: [user] adjusts the dictionary lattice and candidates that use
-     * a learned word get [ZenzRanking.Weights.learned] in the zenz judge.
+     * a learned word get [ZenzRanking.Weights.learned] in the zenz judge, under the same [UserWords.counts] rule.
      */
     fun convertOrNull(
         converter: OssConverter,
@@ -113,8 +113,10 @@ internal object OssBackend {
         if (result.status != OssStatus.OK) return null
         val order = zenz?.let { scorer ->
             val head = ZenzRanking.Head(result.headLength, result.headSurface, result.headReading)
-            val learned = { i: Int -> user != null && result.words[i].any { user.hasBonus(it) } }
-            val strongLearned = { i: Int -> result.words[i].any(strong) }
+            // Only words the lattice could reward count ([UserWords.countedWords]): a one-kana word inside a longer run does not.
+            val counted = { i: Int -> (user ?: UserWords.EMPTY).countedWords(text, result.words[i], result.spans[i]) }
+            val learned = { i: Int -> user != null && counted(i).any { user.hasBonus(it) } }
+            val strongLearned = { i: Int -> counted(i).any(strong) }
             ZenzRanking.rerank(
                 text, result.candidates, result.readings, ZENZ_SCORED, RANKING, head, learned = learned, leftContext = leftContext,
                 external = external, strongLearned = strongLearned, scorer = scorer,
