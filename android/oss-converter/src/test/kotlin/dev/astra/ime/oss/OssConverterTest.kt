@@ -176,6 +176,61 @@ class OssConverterTest {
         assertEquals(16, plain.candidates.size)
     }
 
+    /**
+     * Device report (1.0.1): ねた listed only ネタ and its homophones, never 寝た. A one-word best path has no word to
+     * replace by a split, so a verb and its auxiliary spanning the same reading were unreachable in every list.
+     */
+    private fun splitConverter(): OssConverter {
+        val rows = listOf(
+            "ねた\t1\t1\t3000\tネタ", "ねた\t1\t1\t5000\t妬", "ね\t1\t1\t3000\t寝", "た\t3\t3\t500\tた", "あめ\t1\t1\t3500\t雨",
+        )
+        val dir = temp.root.toPath().resolve("split")
+        val built = temp.root.toPath().resolve("split-out")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(MozcFixture.write(dir, dictionary00 = rows), includeSuffix = true), built)
+        return OssConverter(OssResources.load(built))
+    }
+
+    @Test
+    fun aOneWordBestPathStillOffersItsReadingSplitIntoWords() {
+        val c = splitConverter()
+        // ネタ 100+3000 = 3100; 寝+た 100+3000+200+500 = 3800 (+700); 妬 5100 (+2000).
+        for (correction in listOf(null, EditPenalties().scaled(2.0))) {
+            val r = c.convert("ねた", limit = 20, correction = correction)
+            assertEquals("ネタ", r.candidates.first())
+            assertTrue(r.candidates.toString(), "寝た" in r.candidates)
+            assertTrue("妬" in r.candidates)
+            val i = r.candidates.indexOf("寝た")
+            assertTrue("cheaper than the rarer homophone", i < r.candidates.indexOf("妬"))
+            assertEquals("ねた", r.readings[i])
+            assertEquals(listOf(Word("ね", "寝"), Word("た", "た")), r.words[i])
+            assertEquals(listOf(Span(0, 1, "ね", "寝", Span.Kind.WORD), Span(1, 2, "た", "た", Span.Kind.WORD)), r.spans[i])
+            assertAligned("ねた", r)
+        }
+        // The exact panel: every whole-reading entry first and unchanged, then the split.
+        val exact = c.exactCandidates("ねた")!!
+        assertEquals(2, exact.wholeCount)
+        assertEquals(listOf("ネタ", "妬"), exact.candidates.take(2).map { it.surface })
+        val split = exact.candidates.single { it.surface == "寝た" }
+        assertFalse(split.whole)
+        assertEquals(listOf("ね", "た"), split.spans.map { it.reading })
+        assertEquals(3800L, split.cost)
+    }
+
+    @Test
+    fun aWordInsideALongerPathIsSplitTooAndLearningStillWins() {
+        val c = splitConverter()
+        val r = c.convert("あめねた", limit = 20)
+        assertEquals("雨ネタ", r.candidates.first())
+        assertTrue(r.candidates.toString(), "雨寝た" in r.candidates)
+        assertAligned("あめねた", r)
+        assertTrue("雨寝た" in c.exactCandidates("あめねた")!!.candidates.map { it.surface })
+        // A learned whole word keeps the lead, and the split stays listed behind it.
+        val whole = UserWords(2, mapOf("ねた" to mapOf("ネタ" to 2000)), emptyMap())
+        val learned = c.convert("ねた", limit = 20, user = whole)
+        assertEquals("ネタ", learned.candidates.first())
+        assertTrue("寝た" in learned.candidates)
+    }
+
     /** A noun and its verb that are only right together: no one-word replacement of the best path spells it. */
     @Test
     fun twoWordReplacementsReachTheListAndLeaveTheBestPathAlone() {

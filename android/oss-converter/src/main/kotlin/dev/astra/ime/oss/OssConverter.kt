@@ -300,7 +300,8 @@ class OssConverter internal constructor(
      * straight from the dictionary, so every unique surface stored for the reading is there however rare; the number
      * is the dictionary's, at most a few hundred for one reading. Text that is not one dictionary reading has no such
      * entries: it gets its best exact path plus every same-reading replacement of each word of that path in the
-     * variant window, never the exponential product of all segmentations. Correction and rankers are not involved.
+     * variant window and, per word, the cheapest split of its span into several words, never the exponential
+     * product of all segmentations. Correction and rankers are not involved.
      * Null when [cancelled] says the result is no longer wanted.
      */
     fun exactCandidates(text: String, user: UserWords? = null, cancelled: () -> Boolean = { false }): ExactConversion? {
@@ -343,14 +344,14 @@ class OssConverter internal constructor(
         val found = LinkedHashMap<String, ExactCandidate>()
         whole.forEach { found[it.surface] = it }
         if (unconverted > 0) return ExactConversion(found.values.toList(), whole.size, status)
-        fun build(run: Int, word: Int, replacement: Node?): List<Span> {
+        fun build(run: Int, word: Int, replacement: List<Node>?): List<Span> {
             val spans = ArrayList<Span>()
             var cursor = 0
             runs.forEachIndexed { r, range ->
                 if (cursor < range.first) spans += text.substring(cursor, range.first).let { Span(cursor, range.first, it, it, Span.Kind.PASSTHROUGH) }
                 pieces[r]!!.forEachIndexed { i, node ->
-                    val chosen = if (r == run && i == word) replacement!! else node
-                    spans += nodeSpan(chosen).shifted(range.first)
+                    val chosen = if (r == run && i == word) replacement!! else listOf(node)
+                    chosen.forEach { spans += nodeSpan(it).shifted(range.first) }
                 }
                 cursor = range.last + 1
             }
@@ -376,7 +377,9 @@ class OssConverter internal constructor(
                 val base = localCost(node, prevRight, nextLeft)
                 graph[node.sPos + node.len].flatten()
                     .filter { it.sPos == node.sPos && it.len == node.len && it.key == node.key && it.tango != node.tango }
-                    .forEach { offer(build(r, i, it), total - base + localCost(it, prevRight, nextLeft)) }
+                    .forEach { offer(build(r, i, listOf(it)), total - base + localCost(it, prevRight, nextLeft)) }
+                // The word's span read as several words: a one-word best path (ネタ) would otherwise hide 寝+た.
+                resegment(graph, node, prevRight, nextLeft, reading)?.let { (split, cost) -> offer(build(r, i, split), total - base + cost) }
             }
         }
         // Cheapest total first; the surface breaks ties, so the order does not depend on hash or trie iteration.
@@ -606,8 +609,56 @@ class OssConverter internal constructor(
         matrix.getCost(prevRight.toInt(), node.l.toInt()) + node.wcost + matrix.getCost(node.r.toInt(), nextLeft.toInt())
 
     /**
+     * The cheapest path of two or more words tiling [node]'s typed span, each reading exactly what was [typed] there,
+     * with its cost counted like [localCost] (connections to [prevRight] and [nextLeft] included); null if none. A
+     * Viterbi pass over the nodes inside the span only, so the work is bounded by the lattice like [segmentVariants].
+     */
+    private fun resegment(
+        graph: List<MutableList<MutableList<Node>>>,
+        node: Node,
+        prevRight: Short,
+        nextLeft: Short,
+        typed: String,
+    ): Pair<List<Node>, Long>? {
+        val start = node.sPos
+        val end = node.sPos + node.len
+        if (end - start < 2) return null
+        class Best(val node: Node, val cost: Long, val prev: Best?)
+        // Per end position, the best path into every node ending there (Viterbi state is the node, not the position).
+        val ending = List(end - start + 1) { ArrayList<Best>() }
+        for (p in start + 1..end) {
+            for (n in graph[p].flatten()) {
+                if (n.sPos < start || n.sPos == start && p == end || n.len.toInt() != p - n.sPos) continue
+                if (n.key != typed.substring(n.sPos, p)) continue
+                val from = n.sPos - start
+                var bestPrev: Best? = null
+                var bestCost = Long.MAX_VALUE
+                if (from == 0) {
+                    bestCost = matrix.getCost(prevRight.toInt(), n.l.toInt()).toLong()
+                } else {
+                    for (b in ending[from]) {
+                        val c = b.cost + matrix.getCost(b.node.r.toInt(), n.l.toInt())
+                        if (c < bestCost) {
+                            bestCost = c
+                            bestPrev = b
+                        }
+                    }
+                    if (bestPrev == null) continue
+                }
+                var cost = bestCost + n.wcost
+                if (p == end) cost += matrix.getCost(n.r.toInt(), nextLeft.toInt())
+                ending[p - start] += Best(n, cost, bestPrev)
+            }
+        }
+        val last = ending[end - start].minByOrNull { it.cost } ?: return null
+        val split = generateSequence(last) { it.prev }.map { it.node }.toList().asReversed()
+        return split to last.cost
+    }
+
+    /**
      * Surfaces that differ from the best [path] in one word with the same reading span, plus single words
-     * covering the whole reading (homophones such as 漢字/感じ/幹事 for かんじ). Each is scored with the same
+     * covering the whole reading (homophones such as 漢字/感じ/幹事 for かんじ), and each word's span read as its cheapest
+     * several words instead ([resegment]: 寝+た where ネタ is one word). Each is scored with the same
      * word and connection costs Viterbi uses and returned cheapest first; at most [MAX_VARIANT_WORDS] words
      * per span are tried, so the work is linear in the lattice size. Words that are only right together (a noun and
      * its verb's kanji) need both replaced, so up to [OssLimits.maxPairVariants] of the cheapest two-word replacements
@@ -658,6 +709,11 @@ class OssConverter internal constructor(
                     offer(surface, reading, cost, words, spans)
                     if (alt.key == node.key) swaps[i] += Swap(alt, cost - total)
                 }
+            // The same span read as several words (寝+た for ねた when ネタ is one word): same-span swaps never split a word.
+            resegment(graph, node, prevRight, nextLeft, typed)?.let { (split, cost) ->
+                val replaced = path.subList(0, i) + split + path.subList(i + 1, path.size)
+                offer(replaced.joinToString("") { it.tango }, replaced.joinToString("") { it.key }, base + cost, replaced.map { Word(it.key, it.tango) }, replaced.map(::nodeSpan))
+            }
         }
         for (p in cheapestPairs(path, total, swaps)) {
             val replaced = path.toMutableList().also {
