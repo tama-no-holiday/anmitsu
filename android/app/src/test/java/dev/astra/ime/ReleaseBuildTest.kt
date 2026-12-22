@@ -192,9 +192,9 @@ class ReleaseBuildTest {
     @Test fun theReleaseIsANewUnsignedPackageWithoutNativeLibrariesInLib() {
         val gradle = File("build.gradle.kts").readText()
         assertTrue(gradle.contains("applicationId = \"io.github.tama_no_holiday.anmitsu\""))
-        // 1.0.3: above every earlier build of this applicationId and signer (versionCode 1, 37, 38 and 39), so it updates any of them.
-        assertTrue(gradle.lines().any { it.trim() == "versionCode = 40" })
-        assertTrue(gradle.contains("versionName = \"1.0.3\""))
+        // 1.0.4: above every earlier build of this applicationId and signer (versionCode 1, 37, 38, 39 and 40), so it updates any of them.
+        assertTrue(gradle.lines().any { it.trim() == "versionCode = 41" })
+        assertTrue(gradle.contains("versionName = \"1.0.4\""))
         assertFalse(gradle.contains("jniLibs"))
         assertFalse(gradle.contains("signingConfig ="))
     }
