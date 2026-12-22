@@ -295,13 +295,15 @@ internal class LearningSnapshot(
      * Places the phrase learned for exactly [text] by [LearnedOrder.place] (first, second, or where the ranking put it),
      * and up to [MAX_PREDICTIONS] longer phrases whose reading starts with [text] right after the first candidate.
      * [words] stays aligned with the candidates. [contextRanked]: the model ordered these candidates with context.
-     * [outweighed] gets the phrase and the exact-reading first candidate (0.1.29 rule).
+     * [held]: surfaces the ranking holds behind a candidate before them (OssBackend.Converted.heldBehind); a phrase
+     * spelled so keeps its place. [outweighed] gets the phrase and the exact-reading first candidate (0.1.29 rule).
      */
     fun arrange(
         text: String,
         candidates: List<Candidate>,
         words: List<List<Word>>,
         contextRanked: Boolean = false,
+        held: (String) -> Boolean = { false },
         outweighed: (String, String) -> Boolean = { _, _ -> false },
     ): Pair<List<Candidate>, List<List<Word>>> {
         if (phrases.isEmpty()) return candidates to words
@@ -312,7 +314,8 @@ internal class LearningSnapshot(
             val listed = list.indexOfFirst { it.first.surface == p.surface }
             val others = list.filterIndexed { i, _ -> i != listed }
             val leader = others.firstOrNull()?.first?.takeIf { it.reading == text }
-            val place = LearnedOrder.place(p, registered, contextRanked, leader != null) { outweighed(p.surface, leader!!.surface) }
+            val place = if (listed >= 0 && held(p.surface)) LearnedOrder.KEEP
+            else LearnedOrder.place(p, registered, contextRanked, leader != null) { outweighed(p.surface, leader!!.surface) }
             when {
                 place == LearnedOrder.KEEP && listed >= 0 -> Unit
                 place == LearnedOrder.KEEP -> list.add(minOf(1, list.size), Candidate(text, p.surface, -1.0) to emptyList())

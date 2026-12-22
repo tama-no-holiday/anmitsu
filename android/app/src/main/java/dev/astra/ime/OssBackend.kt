@@ -88,8 +88,16 @@ internal object OssBackend {
         zenz: ZenzRanking.Scorer? = null,
     ): List<Candidate>? = convertOrNull(converter, text, limit, correction, zenz)?.candidates
 
-    /** Candidates with the dictionary words of each one (for learning), in the same order. */
-    class Converted(val candidates: List<Candidate>, val words: List<List<Word>>, val contextRanked: Boolean = false)
+    /**
+     * Candidates with the dictionary words of each one (for learning), in the same order. [heldBehind]: surfaces that a
+     * one-kana particle after committed text ([heldAhead]) keeps behind it, which a learned phrase must not lift past it.
+     */
+    class Converted(
+        val candidates: List<Candidate>,
+        val words: List<List<Word>>,
+        val contextRanked: Boolean = false,
+        val heldBehind: Set<String> = emptySet(),
+    )
 
     /**
      * As [candidatesOrNull], with on-device learning: [user] adjusts the dictionary lattice and candidates that use
@@ -111,17 +119,19 @@ internal object OssBackend {
     ): Converted? {
         val result = converter.convert(text, limit, correction, user)
         if (result.status != OssStatus.OK) return null
+        // Only words the lattice could reward count ([UserWords.countedWords]): a one-kana word inside a longer run does not.
+        val counted = { i: Int -> (user ?: UserWords.EMPTY).countedWords(text, result.words[i], result.spans[i]) }
+        val registered = { i: Int -> user != null && counted(i).any { user.isRegistered(it.reading, it.surface) } }
+        val context = ZenzRanking.contextRanks(RANKING, external, leftContext)
+        // The raw candidate's own lattice spans (か as a dictionary word), which result.spans leaves null for it.
+        val lattice = { i: Int -> result.spans[i] ?: result.rawSpans?.takeIf { result.candidates[i] == text } }
         val order = zenz?.let { scorer ->
             val head = ZenzRanking.Head(result.headLength, result.headSurface, result.headReading)
-            // Only words the lattice could reward count ([UserWords.countedWords]): a one-kana word inside a longer run does not.
-            val counted = { i: Int -> (user ?: UserWords.EMPTY).countedWords(text, result.words[i], result.spans[i]) }
             val learned = { i: Int -> user != null && counted(i).any { user.hasBonus(it) } }
             val strongLearned = { i: Int -> counted(i).any(strong) }
-            val registered = { i: Int -> user != null && counted(i).any { user.isRegistered(it.reading, it.surface) } }
-            val context = ZenzRanking.contextRanks(RANKING, external, leftContext)
             val holds = { held: Int, other: Int ->
                 held != other && result.readings[held] == text && result.readings[other] == text && !registered(other) &&
-                    heldAhead(text, result.spans[held], result.spans[other], held < other, context)
+                    heldAhead(text, lattice(held), lattice(other), held < other, context)
             }
             ZenzRanking.rerank(
                 text, result.candidates, result.readings, ZENZ_SCORED, RANKING, head, learned = learned, leftContext = leftContext,
@@ -129,14 +139,19 @@ internal object OssBackend {
             )
         }
         // Whether the model, not the dictionary, ordered the exact-reading candidates (a failed score keeps the dictionary's).
-        val contextRanked = order != null && ZenzRanking.contextRanks(RANKING, external, leftContext)
+        val contextRanked = order != null && context
         val kept = ZenzRanking.keepExactLead(order ?: result.candidates.indices.toList(), result.readings, text, result.correctionLeads)
+        // What the particle keeps behind it in the final order: the model did not clearly prefer it, so learning may not either.
+        val particle = kept.indexOfFirst { result.readings[it] == text && particleHeld(text, lattice(it), context) }
+        val heldBehind = if (order == null || particle < 0) emptySet<String>() else kept.drop(particle + 1)
+            .filter { result.readings[it] == text && !registered(it) }.map { result.candidates[it] }.toSet()
         return Converted(
             kept.mapIndexed { rank, i ->
                 Candidate(result.readings[i], result.candidates[i], rank.toDouble(), result.spans[i]?.let(::segments))
             },
             kept.map { result.words[it] },
             contextRanked,
+            heldBehind,
         )
     }
 
@@ -151,10 +166,18 @@ internal object OssBackend {
      *   ([heldFirst]): 和菓子 before 我が子 for わがし. Homophones of one word compete freely.
      */
     internal fun heldAhead(text: String, held: List<Span>?, other: List<Span>?, heldFirst: Boolean, context: Boolean): Boolean {
-        val whole = held?.singleOrNull()?.takeIf { it.kind == Span.Kind.WORD && it.typedStart == 0 && it.typedEnd == text.length } ?: return false
-        if (context && text.length == 1 && whole.surface == text) return true
+        if (wholeWord(text, held) == null) return false
+        if (particleHeld(text, held, context)) return true
         return heldFirst && (other?.count { it.kind == Span.Kind.WORD } ?: 0) >= 2
     }
+
+    /** The first rule of [heldAhead]: [spans] are one typed kana as a dictionary word spelled in kana, after committed text. */
+    internal fun particleHeld(text: String, spans: List<Span>?, context: Boolean): Boolean =
+        context && text.length == 1 && wholeWord(text, spans)?.surface == text
+
+    /** The one WORD span covering all of [text], or null (no spans, several, or a literal or passthrough span). */
+    private fun wholeWord(text: String, spans: List<Span>?): Span? =
+        spans?.singleOrNull()?.takeIf { it.kind == Span.Kind.WORD && it.typedStart == 0 && it.typedEnd == text.length }
 
     /** Whether the text before the cursor argues against a learned [phrase] and for [leader]; see [ZenzRanking.contextOutweighs]. */
     fun contextOutweighs(zenz: ZenzRanking.Scorer, text: String, phrase: String, leader: String, leftContext: String, unitsOnly: String): Boolean =

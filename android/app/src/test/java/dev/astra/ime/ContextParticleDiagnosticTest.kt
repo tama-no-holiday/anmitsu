@@ -30,7 +30,7 @@ class ContextParticleDiagnosticTest {
 
     private val judge = ZenzRanking.Scorer { context, _, list ->
         val lead = if (clear.any { context.endsWith(it) }) 4f else 1f
-        FloatArray(list.size) { i -> when (list[i]) { "化" -> -5f + lead; "か" -> -5f; else -12f } }
+        FloatArray(list.size) { i -> when (list[i]) { "化" -> -5f + lead; "か" -> -5f; else -> -12f } }
     }
 
     @Test
@@ -58,7 +58,7 @@ class ContextParticleDiagnosticTest {
         val converter = converter()
         val learned = UserWords(1, mapOf("わが" to mapOf("我が" to 1500)), emptyMap())
         // A narrow model lead for the split (1 nat): the whole word stays first, learned or not, with or without context.
-        val narrow = ZenzRanking.Scorer { _, _, list -> FloatArray(list.size) { i -> when (list[i]) { "我が子" -> -4f; "和菓子" -> -5f; else -12f } } }
+        val narrow = ZenzRanking.Scorer { _, _, list -> FloatArray(list.size) { i -> when (list[i]) { "我が子" -> -4f; "和菓子" -> -5f; else -> -12f } } }
         for (user in listOf(null, learned)) {
             for (context in listOf("", "おやつに")) {
                 val ranked = OssBackend.convertOrNull(converter, "わがし", ConversionWorker.LIMIT, zenz = narrow, user = user,

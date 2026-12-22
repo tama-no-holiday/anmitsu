@@ -1150,7 +1150,7 @@ class CommittedContextTest {
             tinyConverter(listOf("か\t2\t2\t1000\tか", "か\t1\t1\t3000\t化", "か\t1\t1\t3200\t課", "かい\t1\t1\t3000\t貝")),
             spy,
         )
-        spy.scoredIn = { context, candidate -> when (candidate) { "化" -> if (context.endsWith("自動")) 0f else -2f; "か" -> -3f; else -6f } }
+        spy.scoredIn = { context, candidate -> when (candidate) { "化" -> if (context.endsWith("自動")) 0f else -2f; "か" -> -3f; else -> -6f } }
         fun ranked(context: String, learning: LearningSnapshot?): List<String> {
             var result: List<String>? = null
             ime.conversionWorker.submitText("か", learning, context, arrange = true, external = true) { r, _ -> result = r.map { it.surface } }

@@ -415,6 +415,25 @@ class OssConverterTest {
         assertTrue("化の" in inRun.candidates)
     }
 
+    /** The raw candidate keeps no words or spans; [OssConversion.rawSpans] says whether the dictionary spelled it so. */
+    @Test
+    fun theRawCandidateTellsADictionaryWordFromTextAppendedAsTyped() {
+        val c = kasaConverter()
+        // の is a dictionary word spelled in kana: the raw candidate is that word.
+        val no = c.convert("の", limit = 5)
+        val raw = no.candidates.indexOf("の")
+        assertEquals(null, no.spans[raw])
+        assertTrue(no.words[raw].isEmpty())
+        assertEquals(listOf(Span(0, 1, "の", "の", Span.Kind.WORD)), no.rawSpans)
+        // か has only 蚊 and 化 here: the kana is appended as typed, which is no word.
+        val ka = c.convert("か", limit = 5)
+        assertTrue(ka.candidates.toString(), "か" in ka.candidates)
+        assertEquals(null, ka.rawSpans)
+        assertEquals(null, ka.spans[ka.candidates.indexOf("か")])
+        // Only テレビ reads てれび: the kana is appended as typed there too.
+        assertEquals(null, converter.convert("てれび").rawSpans)
+    }
+
     @Test
     fun registeredAndLongerLearnedWordsStillCountInsideARun() {
         val c = kasaConverter()

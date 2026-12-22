@@ -162,6 +162,19 @@ class LearningTest {
         assertEquals(listOf("Codexです", "コーデックスです"), arranged.map { it.surface })
     }
 
+    /** 1.0.3: a phrase the ranking holds behind a one-kana particle keeps its place; anything else still goes first. */
+    @Test
+    fun aHeldPhraseKeepsItsPlace() {
+        val s = store()
+        s.learn("か", "化", listOf(Word("か", "化")))
+        val list = listOf(Candidate("か", "か", 0.0), Candidate("か", "化", 1.0), Candidate("か", "課", 2.0))
+        var asked = 0
+        val held = s.snapshot().arrange("か", list, List(3) { emptyList() }, contextRanked = true, held = { it in setOf("化", "課") }) { _, _ -> asked++; false }
+        assertEquals(listOf("か", "化", "課"), held.first.map { it.surface })
+        assertEquals(0, asked)
+        assertEquals(listOf("化", "か", "課"), s.snapshot().arrange("か", list, List(3) { emptyList() }, contextRanked = true).first.map { it.surface })
+    }
+
     // --- Provenance (0.1.31) ----------------------------------------------------------------------
 
     private val dentist = listOf(Candidate("しかいをつとめます", "司会を務めます", 0.0), Candidate("しかいをつとめます", "歯科医を務めます", 1.0))

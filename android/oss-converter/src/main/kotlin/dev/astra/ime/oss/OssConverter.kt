@@ -109,6 +109,12 @@ class OssConversion(
     val correctionLeads: Boolean = false,
     /** Corrections that did not fit in [candidates]: bounded on their own so exact words never compete with them. */
     val suggestions: List<Suggestion> = emptyList(),
+    /**
+     * The lattice spans the raw candidate (spelled as typed) had before [spans] and [words] dropped them, or null when
+     * the input was only appended as typed: か as the particle word is one WORD span, a kana run without a dictionary
+     * path is LITERAL. For ranking signals only; the raw candidate is still not learned or aligned.
+     */
+    val rawSpans: List<Span>? = null,
 ) {
     /** Redacted: candidates carry user text. */
     override fun toString(): String =
@@ -648,6 +654,7 @@ class OssConverter internal constructor(
             words = top.map { if (it.first == text) emptyList() else it.second.words },
             spans = top.map { if (it.first == text) null else it.second.spans },
             correctionLeads = correctionLeads, suggestions = suggestions,
+            rawSpans = top.firstOrNull { it.first == text }?.second?.spans,
         )
     }
 
