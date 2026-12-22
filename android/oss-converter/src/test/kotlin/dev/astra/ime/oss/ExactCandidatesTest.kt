@@ -153,8 +153,11 @@ class ExactCandidatesTest {
         assertEquals(surfaces.size, surfaces.toSet().size)
         assertTrue(surfaces.containsAll(tinyWords.map { it + "と" + "乙00" }))
         assertTrue(surfaces.containsAll(mediumWords.map { "丙と$it" }))
-        // Replacing both words at once would give 28 x 25 lists; one word at a time gives their sum.
-        assertFalse("丁と乙01" in surfaces)
+        // Replacing both words at once would give 28 x 25 lists; one word at a time gives their sum, plus only the
+        // cheapest few pairs (丁と乙01 is the cheapest: +10 each).
+        val pairs = surfaces.filter { !it.startsWith("丙") && !it.endsWith("乙00") }
+        assertTrue(pairs.toString(), "丁と乙01" in pairs)
+        assertTrue(pairs.toString(), pairs.size <= c.limits.maxPairVariants)
         assertTrue(surfaces.size < 80)
         assertTrue(exact.candidates.all { e -> e.spans.joinToString("") { it.surface } == e.surface })
         assertTrue(exact.candidates.all { e -> e.spans.all { it.kind != Span.Kind.WORD || it.reading == "あめとかみ".substring(it.typedStart, it.typedEnd) } })

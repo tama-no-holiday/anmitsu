@@ -231,6 +231,44 @@ class OssConverterTest {
         assertTrue("寝た" in learned.candidates)
     }
 
+    /**
+     * Real dictionary (1.0.1): きのうねた listed 機能ネタ, 昨日ネタ and 機能寝た but never 昨日寝た, which needs a homophone of
+     * one word and a split of the next together. 寝 has its own left ID here, so the pair's connections differ from the
+     * word it replaces and must be priced again.
+     */
+    @Test
+    fun aSplitPairsWithAHomophoneOfItsNeighbour() {
+        val rows = listOf(
+            "きのう\t1\t1\t3000\t機能", "きのう\t1\t1\t3100\t昨日", "ねた\t1\t1\t3000\tネタ", "ね\t3\t1\t2800\t寝", "た\t3\t3\t500\tた",
+        )
+        val dir = temp.root.toPath().resolve("split-pair")
+        val built = temp.root.toPath().resolve("split-pair-out")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(MozcFixture.write(dir, dictionary00 = rows), includeSuffix = true), built)
+        val resources = OssResources.load(built)
+        val c = OssConverter(resources)
+        val text = "きのうねた"
+        // 機能ネタ 100+3000+300+3000 = 6400; 昨日ネタ 6500; 機能寝た 100+3000+200+2800+200+500 = 6800; 昨日寝た 6900.
+        for (correction in listOf(null, EditPenalties().scaled(2.0))) {
+            val r = c.convert(text, limit = 20, correction = correction)
+            assertEquals("機能ネタ", r.candidates.first())
+            assertTrue(r.candidates.toString(), r.candidates.containsAll(listOf("昨日ネタ", "機能寝た", "昨日寝た")))
+            val i = r.candidates.indexOf("昨日寝た")
+            assertEquals(text, r.readings[i])
+            assertEquals(listOf(Word("きのう", "昨日"), Word("ね", "寝"), Word("た", "た")), r.words[i])
+            assertAligned(text, r)
+        }
+        // Only the pair search reaches it: one-word replacements alone never do.
+        assertFalse("昨日寝た" in OssConverter(resources, OssLimits(maxPairVariants = 0)).convert(text, limit = 20).candidates)
+        // The exact panel lists it too, priced as the full Viterbi path.
+        val exact = c.exactCandidates(text)!!.candidates.single { it.surface == "昨日寝た" }
+        assertEquals(6900L, exact.cost)
+        assertEquals(listOf("きのう", "ね", "た"), exact.spans.map { it.reading })
+        // Learning still decides the lead, and the pair stays listed behind it.
+        val learned = c.convert(text, limit = 20, user = UserWords(3, mapOf("ねた" to mapOf("ネタ" to 2000)), emptyMap()))
+        assertEquals("機能ネタ", learned.candidates.first())
+        assertTrue("昨日寝た" in learned.candidates)
+    }
+
     /** A noun and its verb that are only right together: no one-word replacement of the best path spells it. */
     @Test
     fun twoWordReplacementsReachTheListAndLeaveTheBestPathAlone() {

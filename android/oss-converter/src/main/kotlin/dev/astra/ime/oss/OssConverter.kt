@@ -300,8 +300,9 @@ class OssConverter internal constructor(
      * straight from the dictionary, so every unique surface stored for the reading is there however rare; the number
      * is the dictionary's, at most a few hundred for one reading. Text that is not one dictionary reading has no such
      * entries: it gets its best exact path plus every same-reading replacement of each word of that path in the
-     * variant window and, per word, the cheapest split of its span into several words, never the exponential
-     * product of all segmentations. Correction and rankers are not involved.
+     * variant window and, per word, the cheapest split of its span into several words, plus per run the
+     * [OssLimits.maxPairVariants] cheapest replacements of two words at once (a split counts as one), never the
+     * exponential product of all segmentations. Correction and rankers are not involved.
      * Null when [cancelled] says the result is no longer wanted.
      */
     fun exactCandidates(text: String, user: UserWords? = null, cancelled: () -> Boolean = { false }): ExactConversion? {
@@ -344,13 +345,14 @@ class OssConverter internal constructor(
         val found = LinkedHashMap<String, ExactCandidate>()
         whole.forEach { found[it.surface] = it }
         if (unconverted > 0) return ExactConversion(found.values.toList(), whole.size, status)
-        fun build(run: Int, word: Int, replacement: List<Node>?): List<Span> {
+        // [replaced]: words of run [run] by index, each read as the given nodes over the same typed span.
+        fun build(run: Int, replaced: Map<Int, List<Node>>): List<Span> {
             val spans = ArrayList<Span>()
             var cursor = 0
             runs.forEachIndexed { r, range ->
                 if (cursor < range.first) spans += text.substring(cursor, range.first).let { Span(cursor, range.first, it, it, Span.Kind.PASSTHROUGH) }
                 pieces[r]!!.forEachIndexed { i, node ->
-                    val chosen = if (r == run && i == word) replacement!! else listOf(node)
+                    val chosen = (if (r == run) replaced[i] else null) ?: listOf(node)
                     chosen.forEach { spans += nodeSpan(it).shifted(range.first) }
                 }
                 cursor = range.last + 1
@@ -362,13 +364,15 @@ class OssConverter internal constructor(
         fun offer(spans: List<Span>, cost: Long) {
             segmented += ExactCandidate(spans.joinToString("") { it.surface }, text, cost, false, spans)
         }
-        offer(build(-1, -1, null), total)
+        offer(build(-1, emptyMap()), total)
         runs.forEachIndexed { r, range ->
             if (range.first < windowStart) return@forEachIndexed
             val reading = text.substring(range.first, range.last + 1)
             val graph = lexicon.lattice(reading)
             user?.let { personalize(graph, reading, it) }
             val path = pieces[r]!!
+            val swaps = path.map { ArrayList<Swap>() }
+            val splits = arrayOfNulls<Swap>(path.size)
             for (i in path.indices) {
                 if (cancelled()) return null
                 val node = path[i]
@@ -377,9 +381,21 @@ class OssConverter internal constructor(
                 val base = localCost(node, prevRight, nextLeft)
                 graph[node.sPos + node.len].flatten()
                     .filter { it.sPos == node.sPos && it.len == node.len && it.key == node.key && it.tango != node.tango }
-                    .forEach { offer(build(r, i, listOf(it)), total - base + localCost(it, prevRight, nextLeft)) }
+                    .forEach {
+                        val delta = localCost(it, prevRight, nextLeft) - base
+                        offer(build(r, mapOf(i to listOf(it))), total + delta)
+                        swaps[i] += Swap(listOf(it), delta.toLong())
+                    }
                 // The word's span read as several words: a one-word best path (ネタ) would otherwise hide 寝+た.
-                resegment(graph, node, prevRight, nextLeft, reading)?.let { (split, cost) -> offer(build(r, i, split), total - base + cost) }
+                resegment(graph, node, prevRight, nextLeft, reading)?.let { (split, cost) ->
+                    offer(build(r, mapOf(i to split)), total - base + cost)
+                    splits[i] = Swap(split, cost - base)
+                }
+            }
+            // Two words of the run replaced together, the same bounded pairs the capped list gets (昨日+寝た for 機能ネタ).
+            val runTotal = pathCost(path)
+            for (p in cheapestPairs(path, runTotal, swaps, splits.asList())) {
+                offer(build(r, mapOf(p.first to p.firstNodes, p.second to p.secondNodes)), total - runTotal + p.cost)
             }
         }
         // Cheapest total first; the surface breaks ties, so the order does not depend on hash or trie iteration.
@@ -661,8 +677,8 @@ class OssConverter internal constructor(
      * several words instead ([resegment]: 寝+た where ネタ is one word). Each is scored with the same
      * word and connection costs Viterbi uses and returned cheapest first; at most [MAX_VARIANT_WORDS] words
      * per span are tried, so the work is linear in the lattice size. Words that are only right together (a noun and
-     * its verb's kanji) need both replaced, so up to [OssLimits.maxPairVariants] of the cheapest two-word replacements
-     * compete with them on the same cost.
+     * its verb's kanji, or a homophone next to a split such as 昨日+寝+た for 機能ネタ) need both replaced, so up to
+     * [OssLimits.maxPairVariants] of the cheapest two-word replacements compete with them on the same cost.
      */
     private class Variant(val surface: String, val reading: String, val delta: Long, val words: List<Word>, val spans: List<Span>)
 
@@ -687,6 +703,7 @@ class OssConverter internal constructor(
         val total = pathCost(path)
         val surfaces = path.map { it.tango }
         val swaps = path.map { ArrayList<Swap>() }
+        val splits = arrayOfNulls<Swap>(path.size)
         for (i in path.indices) {
             val node = path[i]
             val prevRight: Short = if (i == 0) 0 else path[i - 1].r
@@ -707,19 +724,18 @@ class OssConverter internal constructor(
                     val spans = pathSpans.toMutableList().also { it[i] = nodeSpan(alt) }
                     val cost = base + local(alt, prevRight, nextLeft)
                     offer(surface, reading, cost, words, spans)
-                    if (alt.key == node.key) swaps[i] += Swap(alt, cost - total)
+                    if (alt.key == node.key) swaps[i] += Swap(listOf(alt), cost - total)
                 }
             // The same span read as several words (寝+た for ねた when ネタ is one word): same-span swaps never split a word.
             resegment(graph, node, prevRight, nextLeft, typed)?.let { (split, cost) ->
                 val replaced = path.subList(0, i) + split + path.subList(i + 1, path.size)
                 offer(replaced.joinToString("") { it.tango }, replaced.joinToString("") { it.key }, base + cost, replaced.map { Word(it.key, it.tango) }, replaced.map(::nodeSpan))
+                splits[i] = Swap(split, base + cost - total)
             }
         }
-        for (p in cheapestPairs(path, total, swaps)) {
-            val replaced = path.toMutableList().also {
-                it[p.first] = p.firstNode
-                it[p.second] = p.secondNode
-            }
+        // A split also pairs with a homophone of another word (昨日+寝た where the best path is 機能+ネタ).
+        for (p in cheapestPairs(path, total, swaps, splits.asList())) {
+            val replaced = p.applyTo(path)
             offer(replaced.joinToString("") { it.tango }, replaced.joinToString("") { it.key }, p.cost, replaced.map { Word(it.key, it.tango) }, replaced.map(::nodeSpan))
         }
         if (path.size > 1) {
@@ -731,19 +747,41 @@ class OssConverter internal constructor(
             .map { Variant(it.key, it.value.reading, it.value.cost - total, it.value.words, it.value.spans) }
     }
 
-    /** One replacement of a path word with the same reading and span; [delta] over the path's total cost. */
-    private class Swap(val node: Node, val delta: Long)
+    /**
+     * One replacement of a path word over the same typed span: a word with the same reading, or the word's span read as
+     * several words ([resegment]); [delta] over the path's total cost.
+     */
+    private class Swap(val nodes: List<Node>, val delta: Long) {
+        val surface: String get() = nodes.joinToString("") { it.tango }
+    }
 
-    private class PairSwap(val first: Int, val firstNode: Node, val second: Int, val secondNode: Node, val cost: Long)
+    private class PairSwap(val first: Int, val firstNodes: List<Node>, val second: Int, val secondNodes: List<Node>, val cost: Long) {
+        fun applyTo(path: List<Node>): List<Node> =
+            path.subList(0, first) + firstNodes + path.subList(first + 1, second) + secondNodes + path.subList(second + 1, path.size)
+    }
+
+    /** Words and connections of [nodes] in order, from [prevRight] to [nextLeft], as Viterbi counts them. */
+    private fun chainCost(nodes: List<Node>, prevRight: Int, nextLeft: Int): Long {
+        var cost = 0L
+        var right = prevRight
+        for (n in nodes) {
+            cost += matrix.getCost(right, n.l.toInt()) + n.wcost
+            right = n.r.toInt()
+        }
+        return cost + matrix.getCost(right, nextLeft)
+    }
 
     /**
      * The cheapest [OssLimits.maxPairVariants] replacements of two words among the last [MAX_PAIR_PATH_WORDS] words of
-     * [path], each from its [MAX_PAIR_WORDS] cheapest [swaps]. Costs are Viterbi's: the two deltas add up unless the
-     * words touch, when the connection between them is priced again.
+     * [path], each from its [MAX_PAIR_WORDS] cheapest [swaps] plus its split from [splits] (at most one per word), so
+     * the work stays bounded by those constants. Costs are Viterbi's: the two deltas add up unless the words touch,
+     * when the connection between them is priced again.
      */
-    private fun cheapestPairs(path: List<Node>, total: Long, swaps: List<List<Swap>>): List<PairSwap> {
+    private fun cheapestPairs(path: List<Node>, total: Long, swaps: List<List<Swap>>, splits: List<Swap?>): List<PairSwap> {
         if (limits.maxPairVariants == 0) return emptyList()
-        val cheapest = swaps.map { list -> list.sortedBy { it.delta }.distinctBy { it.node.tango }.take(MAX_PAIR_WORDS) }
+        val cheapest = swaps.mapIndexed { k, list ->
+            list.sortedBy { it.delta }.distinctBy { it.surface }.take(MAX_PAIR_WORDS) + listOfNotNull(splits[k])
+        }
         val pairs = ArrayList<PairSwap>()
         for (i in maxOf(0, path.size - MAX_PAIR_PATH_WORDS) until path.size) for (j in i + 1 until path.size) {
             for (a in cheapest[i]) for (b in cheapest[j]) {
@@ -753,11 +791,9 @@ class OssConverter internal constructor(
                     // Both words' outer connections and the one between them, with the second word's outer edge once.
                     val prevRight = if (i == 0) 0 else path[i - 1].r.toInt()
                     val nextLeft = if (j == path.lastIndex) 0 else path[j + 1].l.toInt()
-                    fun span(x: Node, y: Node) = matrix.getCost(prevRight, x.l.toInt()) + x.wcost.toLong() +
-                        matrix.getCost(x.r.toInt(), y.l.toInt()) + y.wcost + matrix.getCost(y.r.toInt(), nextLeft)
-                    total - span(path[i], path[j]) + span(a.node, b.node)
+                    total - chainCost(listOf(path[i], path[j]), prevRight, nextLeft) + chainCost(a.nodes + b.nodes, prevRight, nextLeft)
                 }
-                pairs += PairSwap(i, a.node, j, b.node, cost)
+                pairs += PairSwap(i, a.nodes, j, b.nodes, cost)
             }
         }
         return pairs.sortedBy { it.cost }.take(limits.maxPairVariants)
