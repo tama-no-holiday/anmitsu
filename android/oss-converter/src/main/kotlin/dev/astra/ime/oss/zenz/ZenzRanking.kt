@@ -108,6 +108,11 @@ object ZenzRanking {
          * which pairs; nothing is dropped, only the order changes.
          */
         holds: (held: Int, other: Int) -> Boolean = { _, _ -> false },
+        /**
+         * Pairs of [holds] that no model lead overrides (a whole word against a split that reads another word of the
+         * dictionary the wrong way, with no committed text). Like [holds], acts only with [Weights.heldMargin].
+         */
+        firm: (held: Int, other: Int) -> Boolean = { _, _ -> false },
         scorer: Scorer,
     ): List<Int>? {
         require(candidates.size == readings.size)
@@ -151,17 +156,18 @@ object ZenzRanking {
                 logProb.getValue(i) - weights.perEdit * edits.getValue(i) + (if (learned(i)) weights.learned else 0.0)
             }
         }
-        val guarded = weights.heldMargin?.let { m -> heldBack(final, m, holds) { logProb.getValue(it) } } ?: final
+        val guarded = weights.heldMargin?.let { m -> heldBack(final, m, holds, firm) { logProb.getValue(it) } } ?: final
         return guarded + candidates.indices.filter { it !in total }
     }
 
     /**
-     * [order] where no candidate precedes one that [holds] it back unless [model] prefers it by [margin] nats. A held-back
-     * candidate waits right behind the last candidate holding it; everything else keeps its relative order.
+     * [order] where no candidate precedes one that [holds] it back unless [model] prefers it by [margin] nats ([firm]
+     * pairs: never). A held-back candidate waits right behind the last candidate holding it; everything else keeps its
+     * relative order.
      */
-    private fun heldBack(order: List<Int>, margin: Double, holds: (Int, Int) -> Boolean, model: (Int) -> Double): List<Int> {
+    private fun heldBack(order: List<Int>, margin: Double, holds: (Int, Int) -> Boolean, firm: (Int, Int) -> Boolean, model: (Int) -> Double): List<Int> {
         val placed = HashSet<Int>()
-        fun blocked(i: Int) = order.any { h -> h != i && h !in placed && holds(h, i) && model(i) - model(h) < margin }
+        fun blocked(i: Int) = order.any { h -> h != i && h !in placed && holds(h, i) && (firm(h, i) || model(i) - model(h) < margin) }
         val out = ArrayList<Int>(order.size)
         val waiting = ArrayList<Int>()
         for (i in order) {

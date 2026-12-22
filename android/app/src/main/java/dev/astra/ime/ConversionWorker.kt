@@ -80,7 +80,8 @@ internal class ConversionWorker(
     /** Tests only: a scorer and converter in place of the native model and the full dictionary; main thread only. */
     private var testScorer: ZenzRanking.Scorer? = null
 
-    internal fun useForTests(converter: OssConverter, scorer: ZenzRanking.Scorer) {
+    /** A null [scorer] converts as without a model (unless the native one is loaded). */
+    internal fun useForTests(converter: OssConverter, scorer: ZenzRanking.Scorer?) {
         oss = converter
         testScorer = scorer
     }
@@ -359,7 +360,7 @@ internal class ConversionWorker(
                 external && judge != null && !stale() && OssBackend.contextOutweighs(judge, text, phrase, leader, leftContext, unitsOnly)
             }
             val (arranged, arrangedWords) = learning?.takeIf { arrange }
-                ?.arrange(text, converted, words, fromOss?.contextRanked == true, outweighed) ?: (converted to words)
+                ?.arrange(text, converted, words, fromOss?.contextRanked == true, fromOss?.misread.orEmpty(), outweighed) ?: (converted to words)
             val supplemented = extra.insert(text, arranged, emojiRenderable)
             val supplementedWords = supplemented.source.map { i -> if (i >= 0) arrangedWords.getOrElse(i) { emptyList() } else emptyList() }
             withLiteralChoices(text, supplemented.candidates, supplementedWords)

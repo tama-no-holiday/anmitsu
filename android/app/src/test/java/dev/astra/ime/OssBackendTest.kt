@@ -222,7 +222,12 @@ class OssBackendTest {
         assertEquals("化の", longer.candidates.first().surface)
     }
 
-    /** 1.0.3: 和菓子 3100 against 我が+子 3400 (1900 with わが→我が learned); see OssConverterTest for the lattice side. */
+    /**
+     * 1.0.3: 和菓子 3100 against 我が+子 3400 (1900 with わが→我が learned); see OssConverterTest for the lattice side. This
+     * dictionary has no other reading for 我が子 (and the upstream reference cannot look one up), so the split stands for any
+     * split no other word spells, such as 寝+た: the margin rule. The real case, 我が子 also read わがこ, is
+     * [aSplitThatMisreadsAnotherWordNeverLeadsOnTheModelAlone] (1.0.4).
+     */
     @Test
     fun aWholeWordYieldsToASplitOnlyOnAClearModelLead() {
         val converter = converterOf("wagashi", listOf("わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子"))
@@ -246,6 +251,51 @@ class OssBackendTest {
                 assertEquals("context=$context learned=${user != null}", listOf("我が子", "和菓子"), firstTwo(3f, user, context))
             }
         }
+    }
+
+    /** A mapped build over [rows], as the app opens one (only that can look up other readings). */
+    private fun mappedConverterOf(name: String, rows: List<String>): OssConverter {
+        converterOf(name, rows)
+        val dir = temp.root.toPath().resolve("$name-compiled")
+        MappedDictionary.pack(dir)
+        return OssConverter(MappedDictionary.open(dir))
+    }
+
+    /**
+     * 1.0.4 device report: with 我が子 also stored for わがこ, no committed text and a whole-word leader, no model lead (here
+     * up to 10 nats, invented) or learned part puts the split first; it is listed as misread for the history stage. After
+     * committed text the 1.0.3 margin still applies, and a registered word in the split is the user's say.
+     */
+    @Test
+    fun aSplitThatMisreadsAnotherWordNeverLeadsOnTheModelAlone() {
+        val converter = mappedConverterOf("wagako", listOf(
+            "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子", "わがこ\t1\t1\t2500\t我が子", "こ\t1\t1\t1500\t子",
+        ))
+        val learned = UserWords(1, mapOf("わが" to mapOf("我が" to 1500)), emptyMap())
+        val strong = { w: Word -> w == Word("わが", "我が") }
+        fun judge(lead: Float) = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { _, _, list ->
+            FloatArray(list.size) { i -> when (list[i]) { "我が子" -> -3f + lead; "和菓子" -> -3f; else -> -9f } }
+        }
+        fun convert(lead: Float?, user: UserWords?, context: String = "") = OssBackend.convertOrNull(
+            converter, "わがし", 10, zenz = lead?.let(::judge), user = user, leftContext = context, external = context.isNotEmpty(), strong = strong,
+        )!!
+        for (user in listOf(null, learned)) {
+            for (lead in listOf(null, 1f, 3f, 10f)) {
+                val r = convert(lead, user)
+                assertEquals("lead=$lead learned=${user != null}", listOf("和菓子", "我が子"), r.candidates.take(2).map { it.surface })
+                assertEquals(setOf("我が子"), r.misread)
+            }
+            // Committed text: the margin rule of 1.0.3, and nothing is marked for the history stage.
+            assertEquals(listOf("和菓子", "我が子"), convert(1f, user, "おやつに").candidates.take(2).map { it.surface })
+            assertEquals(listOf("我が子", "和菓子"), convert(3f, user, "おやつに").candidates.take(2).map { it.surface })
+            assertEquals(emptySet<String>(), convert(3f, user, "おやつに").misread)
+        }
+        // Without the dictionary signal (the 1.0.3 path), a clear lead put the split first.
+        val before = OssBackend.convertOrNull(converter, "わがし", 10, zenz = judge(3f), otherReading = { _, _ -> null })!!
+        assertEquals("我が子", before.candidates.first().surface)
+        // A registered 子 for し is explicit: the split leads the lattice and is not held.
+        val registered = UserWords(2, mapOf("し" to mapOf("子" to 2500)), mapOf("し" to listOf(AddedWord("子", 3000, 1))))
+        assertEquals("我が子", convert(3f, registered).candidates.first().surface)
     }
 
     @Test

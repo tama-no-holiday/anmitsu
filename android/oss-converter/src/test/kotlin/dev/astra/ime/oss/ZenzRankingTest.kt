@@ -201,6 +201,25 @@ class ZenzRankingTest {
         assertEquals(listOf(2, 0, 1), order)
     }
 
+    /** 1.0.4: a firm pair holds at any model lead; other pairs and unheld candidates keep the margin rule. */
+    @Test
+    fun aFirmHoldYieldsToNoModelLead() {
+        val candidates = listOf("和菓子", "我が子", "和賀氏")
+        val readings = List(3) { "わがし" }
+        val holds = { held: Int, other: Int -> held == 0 && other == 1 }
+        fun order(lead: Float, firm: Boolean) = ZenzRanking.rerank(
+            "わがし", candidates, readings, 8, ZenzRanking.Weights(heldMargin = 2.0), learned = { it == 1 }, holds = holds,
+            firm = { held, other -> firm && held == 0 && other == 1 },
+        ) { _, _, list -> FloatArray(list.size) { i -> when (list[i]) { "和菓子" -> -3f; "我が子" -> -3f + lead; else -> -9f } } }!!
+        for (lead in listOf(1f, 3f, 10f)) assertEquals("lead=$lead", listOf(0, 1, 2), order(lead, firm = true))
+        assertEquals(listOf(1, 0, 2), order(3f, firm = false))
+        // A firm pair the caller does not also hold does nothing.
+        val unheld = ZenzRanking.rerank("わがし", candidates, readings, 8, ZenzRanking.Weights(heldMargin = 2.0), firm = { _, _ -> true }) { _, _, list ->
+            FloatArray(list.size) { i -> if (list[i] == "我が子") 7f else -3f }
+        }!!
+        assertEquals(1, unheld[0])
+    }
+
     private val limits = ZenzRanking.Weights(phraseGap = 3.0, phraseShift = 1.5)
 
     /** Each context answers the leader's lead over the phrase, in nats; the prompts asked are in [asked]. */

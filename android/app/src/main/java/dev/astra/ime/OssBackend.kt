@@ -88,8 +88,16 @@ internal object OssBackend {
         zenz: ZenzRanking.Scorer? = null,
     ): List<Candidate>? = convertOrNull(converter, text, limit, correction, zenz)?.candidates
 
-    /** Candidates with the dictionary words of each one (for learning), in the same order. */
-    class Converted(val candidates: List<Candidate>, val words: List<List<Word>>, val contextRanked: Boolean = false)
+    /**
+     * Candidates with the dictionary words of each one (for learning), in the same order. [misread]: surfaces held behind
+     * the dictionary's whole word as misread splits ([misreadSplits]), which history must not pin first either.
+     */
+    class Converted(
+        val candidates: List<Candidate>,
+        val words: List<List<Word>>,
+        val contextRanked: Boolean = false,
+        val misread: Set<String> = emptySet(),
+    )
 
     /**
      * As [candidatesOrNull], with on-device learning: [user] adjusts the dictionary lattice and candidates that use
@@ -108,6 +116,8 @@ internal object OssBackend {
         external: Boolean = false,
         /** Learned words that count when the model ranks with context: explicit choices and registered words. */
         strong: (Word) -> Boolean = { user?.hasBonus(it) == true },
+        /** [misreadSplits]' dictionary signal; diagnostics pass `{ _, _ -> null }` to see the order without it. */
+        otherReading: (String, List<Span>) -> String? = converter::otherReading,
     ): Converted? {
         val result = converter.convert(text, limit, correction, user)
         if (result.status != OssStatus.OK) return null
@@ -117,6 +127,7 @@ internal object OssBackend {
         val context = ZenzRanking.contextRanks(RANKING, external, leftContext)
         // The raw candidate's own lattice spans (か as a dictionary word), which result.spans leaves null for it.
         val lattice = { i: Int -> result.spans[i] ?: result.rawSpans?.takeIf { result.candidates[i] == text } }
+        val misread = misreadSplits(text, result.readings, lattice, registered, context, otherReading)
         val order = zenz?.let { scorer ->
             val head = ZenzRanking.Head(result.headLength, result.headSurface, result.headReading)
             val learned = { i: Int -> user != null && counted(i).any { user.hasBonus(it) } }
@@ -127,7 +138,8 @@ internal object OssBackend {
             }
             ZenzRanking.rerank(
                 text, result.candidates, result.readings, ZENZ_SCORED, RANKING, head, learned = learned, leftContext = leftContext,
-                external = external, strongLearned = strongLearned, holds = holds, scorer = scorer,
+                external = external, strongLearned = strongLearned, holds = holds,
+                firm = { held, other -> misread[other] == held }, scorer = scorer,
             )
         }
         // Whether the model, not the dictionary, ordered the exact-reading candidates (a failed score keeps the dictionary's).
@@ -139,7 +151,37 @@ internal object OssBackend {
             },
             kept.map { result.words[it] },
             contextRanked,
+            misread.keys.mapTo(HashSet()) { result.candidates[it] },
         )
+    }
+
+    /**
+     * Without committed text ([context] false), the splits among the [ZENZ_SCORED] candidates that the dictionary ranks
+     * behind its first exact candidate, a single word for the whole of [text], and whose whole surface the dictionary stores
+     * as one word of another reading ([OssConverter.otherReading]: 我が+子 for わがし is 我が子 of わがこ), mapped to that
+     * leader. No model lead or learned part puts such a split ahead of the leader ([ZenzRanking.rerank]'s `firm`); a
+     * registered word in it, an explicit phrase, or committed text still can. A split no other reading spells (寝+た for
+     * ねた, 昨日+寝た) keeps the [heldAhead] margin.
+     */
+    internal fun misreadSplits(
+        text: String,
+        readings: List<String>,
+        lattice: (Int) -> List<Span>?,
+        registered: (Int) -> Boolean,
+        context: Boolean,
+        otherReading: (String, List<Span>) -> String?,
+    ): Map<Int, Int> {
+        if (context) return emptyMap()
+        val leader = readings.indexOfFirst { it == text }
+        if (leader < 0 || wholeWord(text, lattice(leader)) == null) return emptyMap()
+        val out = HashMap<Int, Int>()
+        for (i in leader + 1 until minOf(ZENZ_SCORED, readings.size)) {
+            if (readings[i] != text || registered(i)) continue
+            // The raw candidate, spelled as typed, is a literal choice, not a misreading.
+            val spans = lattice(i)?.takeIf { s -> s.joinToString("") { it.surface } != text } ?: continue
+            if (otherReading(text, spans) != null) out[i] = leader
+        }
+        return out
     }
 
     /**
@@ -150,7 +192,8 @@ internal object OssBackend {
      *   one-kana word turns 自然 + か into 自然化, while a clear lead (自動 + か) still does. Without committed text the
      *   kana is a whole input and learning stands (か→化 learned gives 化).
      * - a single dictionary word for the whole input against a split of the same reading the dictionary ranks behind it
-     *   ([heldFirst]): 和菓子 before 我が子 for わがし. Homophones of one word compete freely.
+     *   ([heldFirst]): 和菓子 before 我が子 for わがし. Homophones of one word compete freely. Without committed text, a split
+     *   that reads another dictionary word the wrong way is held at any lead ([misreadSplits]).
      */
     internal fun heldAhead(text: String, held: List<Span>?, other: List<Span>?, heldFirst: Boolean, context: Boolean): Boolean {
         if (wholeWord(text, held) == null) return false

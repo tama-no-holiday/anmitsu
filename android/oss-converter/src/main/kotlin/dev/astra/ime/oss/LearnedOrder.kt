@@ -10,7 +10,9 @@ package dev.astra.ime.oss
  * - [Strength.IMPLICIT]: the user accepted what was ranked first. It is never put first: that would only repeat the
  *   ranking that produced it and harden it against later context. It stays where the ranking puts it.
  * - [Strength.LEGACY]: history from before provenance was kept, whose actions are unknown. Without context ranking it
- *   goes first as before; when the model ranks with context ([contextRanks]) it stays where the ranking puts it.
+ *   goes first as before; when the model ranks with context ([contextRanks]) it stays where the ranking puts it, and
+ *   likewise when the ranking holds it behind a whole dictionary word as a misread split (1.0.4, `heldBehind`: 我が子 for
+ *   わがし), since such a phrase may only repeat a ranking that put the split first. It is kept, never erased.
  * A phrase holding a word the user registered for part of its reading counts as explicit.
  */
 object LearnedOrder {
@@ -45,18 +47,20 @@ object LearnedOrder {
     /**
      * 0 (first), 1 (second) or [KEEP] for [phrase]. [leaderReadsText]: the first other candidate reads exactly the
      * typed text; [outweighed] is asked only when it could matter (an explicit or legacy phrase that would go first).
+     * [heldBehind]: the ranking holds the phrase's surface behind a whole dictionary word (a misread split).
      */
     fun place(
         phrase: Phrase,
         registered: Set<Pair<String, String>>,
         contextRanks: Boolean,
         leaderReadsText: Boolean,
+        heldBehind: Boolean = false,
         outweighed: () -> Boolean,
     ): Int {
         val strength = if (registeredIn(phrase, registered)) Strength.EXPLICIT else phrase.strength
         return when (strength) {
             Strength.IMPLICIT -> KEEP
-            Strength.LEGACY -> if (contextRanks) KEEP else 0
+            Strength.LEGACY -> if (contextRanks || heldBehind) KEEP else 0
             Strength.EXPLICIT -> if (!registeredIn(phrase, registered) && leaderReadsText && outweighed()) 1 else 0
         }
     }

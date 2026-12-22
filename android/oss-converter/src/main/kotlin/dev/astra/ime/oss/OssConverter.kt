@@ -494,6 +494,35 @@ class OssConverter internal constructor(
         }
     }
 
+    /**
+     * For a candidate of [text] made of several dictionary words ([spans]), another reading under which the dictionary
+     * stores its whole surface as one word, or null: 我が+子 (わが|し) for わがし is the word 我が子 of わがこ, so it reads a
+     * known word the wrong way. A dictionary signal, no word list. Only readings that keep every word's reading but the last
+     * one's are searched (that prefix at least [MIN_OTHER_PREFIX] kana), at most [OTHER_EXTRA] kana longer than [text],
+     * over [OTHER_NODES] trie nodes of a [MappedDictionary] (the upstream reference has no walk and finds none): a word read
+     * otherwise elsewhere can be missed, never invented. Cached per surface; meant for the few candidates a ranker reorders.
+     */
+    fun otherReading(text: String, spans: List<Span>): String? {
+        if (spans.size < 2 || spans.any { it.kind != Span.Kind.WORD }) return null
+        val prefix = spans.dropLast(1).joinToString("") { it.reading }
+        if (prefix.length < MIN_OTHER_PREFIX) return null
+        val surface = spans.joinToString("") { it.surface }
+        return try {
+            synchronized(lock) {
+                otherReadings.getOrPut(Triple(text, prefix, surface)) {
+                    lexicon.readingOf(surface, prefix, text.length + OTHER_EXTRA, text, OTHER_NODES).orEmpty()
+                }
+            }.ifEmpty { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Guarded by [lock]; "" for none.
+    private val otherReadings = object : LinkedHashMap<Triple<String, String, String>, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, String, String>, String>) = size > RUN_CACHE_SIZE
+    }
+
     private fun convertRuns(
         text: String,
         runs: List<IntRange>,
@@ -880,6 +909,10 @@ class OssConverter internal constructor(
         const val MAX_COMPLETION_PREFIX = 24
         /** Trie nodes one completion lookup may visit: breadth first, so shorter words are found first. */
         const val COMPLETION_NODES = 5_000
+        /** [otherReading]: shortest shared prefix (one kana would walk a large part of the trie), extra kana, nodes walked. */
+        const val MIN_OTHER_PREFIX = 2
+        const val OTHER_EXTRA = 2
+        const val OTHER_NODES = 2_000
     }
 
     private fun convertibleRuns(text: String): List<IntRange> {

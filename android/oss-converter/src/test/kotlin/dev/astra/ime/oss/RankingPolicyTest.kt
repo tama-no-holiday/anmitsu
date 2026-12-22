@@ -78,7 +78,7 @@ class RankingPolicyTest {
     @Test fun anAcceptedPhraseIsNeverPinnedAndAChosenOneIsFirstUnlessContextOutweighsIt() {
         val implicit = LearnedOrder.Phrase("しかい", "歯科医", Strength.IMPLICIT)
         val explicit = LearnedOrder.Phrase("しかい", "歯科医", Strength.EXPLICIT)
-        for (ranks in listOf(true, false)) assertEquals(LearnedOrder.KEEP, LearnedOrder.place(implicit, emptySet(), ranks, true, always))
+        for (ranks in listOf(true, false)) assertEquals(LearnedOrder.KEEP, LearnedOrder.place(implicit, emptySet(), ranks, true, outweighed = always))
         assertEquals(0, LearnedOrder.place(explicit, emptySet(), contextRanks = false, leaderReadsText = true, outweighed = never))
         assertEquals(0, LearnedOrder.place(explicit, emptySet(), contextRanks = true, leaderReadsText = true, outweighed = never))
         assertEquals(1, LearnedOrder.place(explicit, emptySet(), contextRanks = true, leaderReadsText = true, outweighed = always))
@@ -90,6 +90,17 @@ class RankingPolicyTest {
         assertEquals(Strength.LEGACY, legacy.strength)
         assertEquals(0, LearnedOrder.place(legacy, emptySet(), contextRanks = false, leaderReadsText = true, outweighed = always))
         assertEquals(LearnedOrder.KEEP, LearnedOrder.place(legacy, emptySet(), contextRanks = true, leaderReadsText = true, outweighed = never))
+    }
+
+    /** 1.0.4: a legacy phrase the ranking holds behind a whole word (我が子 for わがし) stays there; explicit say still leads. */
+    @Test fun aLegacyMisreadSplitIsNotPinnedButAnExplicitOrRegisteredOneIs() {
+        val legacy = LearnedOrder.Phrase("わがし", "我が子")
+        assertEquals(LearnedOrder.KEEP, LearnedOrder.place(legacy, emptySet(), contextRanks = false, leaderReadsText = true, heldBehind = true, outweighed = never))
+        assertEquals(0, LearnedOrder.place(legacy, emptySet(), contextRanks = false, leaderReadsText = true, heldBehind = false, outweighed = never))
+        val explicit = LearnedOrder.Phrase("わがし", "我が子", Strength.EXPLICIT)
+        assertEquals(0, LearnedOrder.place(explicit, emptySet(), contextRanks = false, leaderReadsText = true, heldBehind = true, outweighed = never))
+        assertEquals(0, LearnedOrder.place(legacy, setOf("し" to "子"), contextRanks = false, leaderReadsText = true, heldBehind = true, outweighed = never))
+        assertEquals(LearnedOrder.KEEP, LearnedOrder.place(LearnedOrder.Phrase("わがし", "我が子", Strength.IMPLICIT), emptySet(), false, true, heldBehind = true, outweighed = always))
     }
 
     @Test fun theLatestExplicitPhraseSpeaksForAReadingAndRegisteredWordsOnlyCountForTheirOwnReading() {

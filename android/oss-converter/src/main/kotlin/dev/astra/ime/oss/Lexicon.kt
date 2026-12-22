@@ -28,6 +28,13 @@ internal interface Lexicon {
 
     /** Words extending [prefix]; only [MappedLexicon] walks its trie for them, the upstream reference has none. */
     fun predictions(prefix: String, limit: Int, maxNodes: Int = 20_000): List<MappedLexicon.Prediction> = emptyList()
+
+    /**
+     * A reading longer than [prefix] that starts with it, is at most [maxLength] long, is not [except] and stores [spelled]
+     * as a word, or null; over at most [maxNodes] trie nodes. Only [MappedLexicon] walks its trie, the upstream reference
+     * finds none (as for [predictions]).
+     */
+    fun readingOf(spelled: String, prefix: String, maxLength: Int, except: String, maxNodes: Int): String? = null
 }
 
 /**
