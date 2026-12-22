@@ -157,8 +157,8 @@ internal object OssBackend {
 
     /**
      * Without committed text ([context] false), the splits among the [ZENZ_SCORED] candidates that the dictionary ranks
-     * behind its first exact candidate, a single word for the whole of [text], and whose whole surface the dictionary stores
-     * as one word of another reading ([OssConverter.otherReading]: 我が+子 for わがし is 我が子 of わがこ), mapped to that
+     * behind its first exact candidate, a single word for the whole of [text], and whose last kanji the dictionary prefers
+     * under another reading ([OssConverter.otherReading]: 我が+子 for わがし reads 我が子, which is わがこ), mapped to that
      * leader. No model lead or learned part puts such a split ahead of the leader ([ZenzRanking.rerank]'s `firm`); a
      * registered word in it, an explicit phrase, or committed text still can. A split no other reading spells (寝+た for
      * ねた, 昨日+寝た) keeps the [heldAhead] margin.

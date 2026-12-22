@@ -1,6 +1,7 @@
 package dev.astra.ime.oss
 
 import com.kazumaproject.graph.Node
+import com.kazumaproject.hiraToKata
 import com.kazumaproject.mozc.ConnectionMatrix
 import com.kazumaproject.viterbi.FindPath
 import java.util.concurrent.atomic.AtomicLongArray
@@ -228,9 +229,20 @@ class OssConverter internal constructor(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RunKey, RunResult>) = size > RUN_CACHE_SIZE
     }
 
+    /**
+     * The [UserWords] the personalized runs in [runCache] were built with. A version only orders one store's snapshots:
+     * another store (rebuilt, or one per test history) starts its versions over, so a new instance drops those runs.
+     * Guarded by [lock].
+     */
+    private var cachedUser: UserWords? = null
+
     /** [endsInput]: the run's last kana is the last character of the whole input, so correction never deletes it. */
-    private fun convertRun(reading: String, correction: EditPenalties?, user: UserWords?, endsInput: Boolean): RunResult =
-        runCache.getOrPut(RunKey(reading, correction, user?.version ?: -1, endsInput)) {
+    private fun convertRun(reading: String, correction: EditPenalties?, user: UserWords?, endsInput: Boolean): RunResult {
+        if (user != null && user !== cachedUser) {
+            runCache.keys.removeAll { it.userVersion != -1L }
+            cachedUser = user
+        }
+        return runCache.getOrPut(RunKey(reading, correction, user?.version ?: -1, endsInput)) {
             val learned = learnedLattice(reading, user)
             val exact = learned.graph
             val exactPath = learned.path
@@ -263,6 +275,7 @@ class OssConverter internal constructor(
                 heldBack = if (correctionLeads || !fuzzyPath.any { it.key != reading.substring(it.sPos, it.sPos + it.len) }) emptyList() else fuzzyPath,
             )
         }
+    }
 
     /**
      * Applies [user] to a lattice over [reading]: learned dictionary words get cheaper, and user words that are
@@ -495,32 +508,83 @@ class OssConverter internal constructor(
     }
 
     /**
-     * For a candidate of [text] made of several dictionary words ([spans]), another reading under which the dictionary
-     * stores its whole surface as one word, or null: 我が+子 (わが|し) for わがし is the word 我が子 of わがこ, so it reads a
-     * known word the wrong way. A dictionary signal, no word list. Only readings that keep every word's reading but the last
-     * one's are searched (that prefix at least [MIN_OTHER_PREFIX] kana), at most [OTHER_EXTRA] kana longer than [text],
-     * over [OTHER_NODES] trie nodes of a [MappedDictionary] (the upstream reference has no walk and finds none): a word read
-     * otherwise elsewhere can be missed, never invented. Cached per surface; meant for the few candidates a ranker reorders.
+     * For a candidate of [text] made of several dictionary words ([spans]) that ends in one kanji, the reading it would
+     * have if that kanji were read the way the dictionary prefers after the word before it, or null: 我が+子 (わが|し) for
+     * わがし gives わがこ, because 子 read こ costs less there than 子 read し (connection from the previous word, word cost and
+     * the connection to EOS, as Viterbi counts them). So the candidate spells another reading's words, read the wrong way,
+     * whether or not the dictionary also stores 我が子 as one word. A dictionary signal, no word list. Only one-kana readings
+     * are tried for the last kanji ([cheaperReading]): bounded work, no conversion; a kanji read otherwise with more kana
+     * can be missed, never invented. Splits ending in kana (寝+た) never qualify. Cached per split.
      */
     fun otherReading(text: String, spans: List<Span>): String? {
         if (spans.size < 2 || spans.any { it.kind != Span.Kind.WORD }) return null
-        val prefix = spans.dropLast(1).joinToString("") { it.reading }
-        if (prefix.length < MIN_OTHER_PREFIX) return null
-        val surface = spans.joinToString("") { it.surface }
+        val last = spans.last()
+        val kanji = last.surface.singleOrNull() ?: return null
+        if (Character.UnicodeScript.of(kanji.code) != Character.UnicodeScript.HAN) return null
+        val before = spans[spans.size - 2]
+        val key = listOf(before.reading, before.surface, last.reading, last.surface)
         return try {
-            synchronized(lock) {
-                otherReadings.getOrPut(Triple(text, prefix, surface)) {
-                    lexicon.readingOf(surface, prefix, text.length + OTHER_EXTRA, text, OTHER_NODES).orEmpty()
-                }
-            }.ifEmpty { null }
+            synchronized(lock) { otherReadings.getOrPut(key) { cheaperReading(before, last).orEmpty() } }
+                .ifEmpty { null }
+                ?.let { kana -> spans.dropLast(1).joinToString("") { it.reading } + kana }
+                ?.takeIf { it != text }
         } catch (e: Exception) {
             null
         }
     }
 
     // Guarded by [lock]; "" for none.
-    private val otherReadings = object : LinkedHashMap<Triple<String, String, String>, String>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, String, String>, String>) = size > RUN_CACHE_SIZE
+    private val otherReadings = object : LinkedHashMap<List<String>, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<String>, String>) = size > RUN_CACHE_SIZE
+    }
+
+    /** The surface a token of [reading] spells, as [nodes] builds it. */
+    private fun spelled(reading: String, nodeId: Int): String = when (nodeId) {
+        -2 -> reading
+        -1 -> reading.hiraToKata()
+        else -> lexicon.surface(nodeId)
+    }
+
+    /**
+     * A one-kana reading other than [last]'s under which the dictionary also spells [last]'s surface and that costs less
+     * after [before] (any of its POS rows) up to EOS, the cheapest such; null if none. Looks at [last]'s own reading for
+     * the surface's node ID, then at each one-kana reading's entries comparing node IDs only (no surface decoded there).
+     */
+    private fun cheaperReading(before: Span, last: Span): String? {
+        val beforeId = lexicon.termId(before.reading).takeIf { it >= 1 } ?: return null
+        val rights = HashSet<Int>()
+        lexicon.forEachEntry(beforeId) { pos, _, nodeId ->
+            if (spelled(before.reading, nodeId) == before.surface) rights += lexicon.rightId(pos).toInt()
+        }
+        val typedId = lexicon.termId(last.reading).takeIf { it >= 1 } ?: return null
+        var surfaceId = -1
+        lexicon.forEachEntry(typedId) { _, _, nodeId ->
+            if (surfaceId < 0 && nodeId >= 0 && lexicon.surface(nodeId) == last.surface) surfaceId = nodeId
+        }
+        if (rights.isEmpty() || surfaceId < 0) return null
+        fun cost(termId: Int): Long {
+            var best = Long.MAX_VALUE
+            lexicon.forEachEntry(termId) { pos, wordCost, nodeId ->
+                if (nodeId != surfaceId) return@forEachEntry
+                val tail = wordCost.toLong() + matrix.getCost(lexicon.rightId(pos).toInt(), 0)
+                for (r in rights) best = minOf(best, matrix.getCost(r, lexicon.leftId(pos).toInt()) + tail)
+            }
+            return best
+        }
+        var bestCost = cost(typedId)
+        var found: String? = null
+        for (c in 'ぁ'..'ゖ') {
+            val kana = c.toString()
+            if (kana == last.reading) continue
+            val id = lexicon.termId(kana)
+            if (id < 1) continue
+            val other = cost(id)
+            if (other < bestCost) {
+                bestCost = other
+                found = kana
+            }
+        }
+        return found
     }
 
     private fun convertRuns(
@@ -909,10 +973,6 @@ class OssConverter internal constructor(
         const val MAX_COMPLETION_PREFIX = 24
         /** Trie nodes one completion lookup may visit: breadth first, so shorter words are found first. */
         const val COMPLETION_NODES = 5_000
-        /** [otherReading]: shortest shared prefix (one kana would walk a large part of the trie), extra kana, nodes walked. */
-        const val MIN_OTHER_PREFIX = 2
-        const val OTHER_EXTRA = 2
-        const val OTHER_NODES = 2_000
     }
 
     private fun convertibleRuns(text: String): List<IntRange> {

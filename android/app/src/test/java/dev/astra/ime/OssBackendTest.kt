@@ -224,8 +224,8 @@ class OssBackendTest {
 
     /**
      * 1.0.3: 和菓子 3100 against 我が+子 3400 (1900 with わが→我が learned); see OssConverterTest for the lattice side. This
-     * dictionary has no other reading for 我が子 (and the upstream reference cannot look one up), so the split stands for any
-     * split no other word spells, such as 寝+た: the margin rule. The real case, 我が子 also read わがこ, is
+     * dictionary has no other reading for 子, so the split stands for any split that reads its words the usual way, such
+     * as 寝+た: the margin rule. The real case, 子 cheaper read こ (我が子 is わがこ), is
      * [aSplitThatMisreadsAnotherWordNeverLeadsOnTheModelAlone] (1.0.4).
      */
     @Test
@@ -253,7 +253,7 @@ class OssBackendTest {
         }
     }
 
-    /** A mapped build over [rows], as the app opens one (only that can look up other readings). */
+    /** A mapped build over [rows], as the app opens one. */
     private fun mappedConverterOf(name: String, rows: List<String>): OssConverter {
         converterOf(name, rows)
         val dir = temp.root.toPath().resolve("$name-compiled")
@@ -262,14 +262,15 @@ class OssBackendTest {
     }
 
     /**
-     * 1.0.4 device report: with 我が子 also stored for わがこ, no committed text and a whole-word leader, no model lead (here
-     * up to 10 nats, invented) or learned part puts the split first; it is listed as misread for the history stage. After
-     * committed text the 1.0.3 margin still applies, and a registered word in the split is the user's say.
+     * 1.0.4 device report: 子 costs less read こ than read し, so 我が+子 for わがし reads 我が子 (わがこ) the wrong way; as in the
+     * real dictionary there is no word わがこ, only that split. With no committed text and a whole-word leader, no model
+     * lead (here up to 10 nats, invented) or learned part puts the split first; it is listed as misread for the history
+     * stage. After committed text the 1.0.3 margin still applies, and a registered word in the split is the user's say.
      */
     @Test
     fun aSplitThatMisreadsAnotherWordNeverLeadsOnTheModelAlone() {
         val converter = mappedConverterOf("wagako", listOf(
-            "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子", "わがこ\t1\t1\t2500\t我が子", "こ\t1\t1\t1500\t子",
+            "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子", "こ\t1\t1\t900\t子",
         ))
         val learned = UserWords(1, mapOf("わが" to mapOf("我が" to 1500)), emptyMap())
         val strong = { w: Word -> w == Word("わが", "我が") }

@@ -279,43 +279,6 @@ internal class MappedLexicon private constructor(s: List<ByteBuffer>) : Lexicon 
         return best.values.sortedWith(compareBy({ it.cost }, { it.reading.length })).take(limit)
     }
 
-    /** Breadth first below [prefix] like [predictions], but only to [maxLength] and stopping at the first match. */
-    override fun readingOf(spelled: String, prefix: String, maxLength: Int, except: String, maxNodes: Int): String? {
-        if (prefix.isEmpty() || maxLength <= prefix.length) return null
-        var n = 0
-        for (c in prefix) {
-            n = traverse(n, c)
-            if (n == -1) return null
-        }
-        val queue = ArrayDeque<Pair<Int, String>>()
-        queue.addLast(n to prefix)
-        var visited = 0
-        while (queue.isNotEmpty() && visited < maxNodes) {
-            val (pos, reading) = queue.removeFirst()
-            if (reading.length >= maxLength) continue
-            var child = firstChild(pos)
-            while (child != -1 && yomiLbs[child] && visited < maxNodes) {
-                visited++
-                val r = reading + yomiLabels.get(yomiLbs.rank1(child))
-                if (yomiLeaf[child] && r != except) {
-                    val termId = termIdAt(child)
-                    var found = false
-                    if (termId >= 1) forEachEntry(termId) { _, _, nodeId ->
-                        if (!found) found = spelled == when (nodeId) {
-                            -2 -> r
-                            -1 -> r.hiraToKata()
-                            else -> surface(nodeId)
-                        }
-                    }
-                    if (found) return r
-                }
-                queue.addLast(child to r)
-                child++
-            }
-        }
-        return null
-    }
-
     /** Every reading in the trie with its term ID, breadth first. A whole-dictionary walk: tools and audits only. */
     fun forEachReading(action: (reading: String, termId: Int) -> Unit) {
         val queue = ArrayDeque<Pair<Int, String>>()

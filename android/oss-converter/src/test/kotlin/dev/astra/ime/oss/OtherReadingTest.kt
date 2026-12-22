@@ -7,12 +7,15 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 
-/** 1.0.4: [OssConverter.otherReading], the dictionary signal that a split reads another word the wrong way (我が子 = わがこ). */
+/**
+ * 1.0.4: [OssConverter.otherReading], the dictionary signal that a split reads its last kanji the wrong way (我が+子 for
+ * わがし is わがこ). As in the real dictionary, わがこ has no word of its own here: its best path is 我が+子 too.
+ */
 class OtherReadingTest {
     @get:Rule
     val temp = TemporaryFolder()
 
-    /** A mapped build over [rows] (0 BOS/EOS, 1 noun, 2 particle), as the app opens one; [mapped] false gives the upstream reference. */
+    /** A build over [rows] (0 BOS/EOS, 1 noun, 2 particle); [mapped] as the app opens one, else the upstream reference. */
     private fun converterOf(rows: List<String>, mapped: Boolean = true): OssConverter {
         val src = temp.newFolder().toPath()
         fun write(file: String, lines: List<String>) =
@@ -28,41 +31,44 @@ class OtherReadingTest {
         return OssConverter(MappedDictionary.open(out))
     }
 
+    // 子 costs less read こ (900) than read し (1000).
     private val rows = listOf(
-        "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子", "わがこ\t1\t1\t2500\t我が子", "こ\t1\t1\t1500\t子",
+        "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子", "こ\t1\t1\t900\t子",
         "ねた\t1\t1\t3000\tネタ", "ね\t1\t1\t2200\t寝", "た\t2\t2\t1000\tた",
     )
 
     private fun word(s: Int, e: Int, r: String, w: String) = Span(s, e, r, w, Span.Kind.WORD)
 
     @Test
-    fun aSplitSpelledAsAnotherReadingsWordIsFound() {
-        val c = converterOf(rows)
-        val split = c.convert("わがし", limit = 10)
-        assertEquals(listOf("和菓子", "我が子"), split.candidates.take(2))
-        assertEquals("わがこ", c.otherReading("わがし", split.spans[1]!!))
-        // The typed reading itself is never "another" reading, and one word is not a split.
-        assertNull(c.otherReading("わがこ", listOf(word(0, 2, "わが", "我が"), word(2, 3, "こ", "子"))))
-        assertNull(c.otherReading("わがし", listOf(word(0, 3, "わがし", "和菓子"))))
+    fun aSplitWhoseLastKanjiIsCheaperReadOtherwiseIsFound() {
+        for (mapped in listOf(true, false)) {
+            val c = converterOf(rows, mapped)
+            val split = c.convert("わがし", limit = 10)
+            assertEquals(listOf("和菓子", "我が子"), split.candidates.take(2))
+            assertEquals("mapped=$mapped", "わがこ", c.otherReading("わがし", split.spans[1]!!))
+            // わがこ: no whole word, the split is the best path and reads 子 the cheap way already.
+            val wagako = c.convert("わがこ", limit = 10)
+            assertEquals("我が子", wagako.candidates.first())
+            assertNull(c.otherReading("わがこ", wagako.spans[0]!!))
+            // One word is not a split.
+            assertNull(c.otherReading("わがし", listOf(word(0, 3, "わがし", "和菓子"))))
+        }
     }
 
     @Test
-    fun splitsNoOtherReadingSpellsAreNotFlagged() {
+    fun splitsThatReadTheirLastWordTheUsualWayAreNotFlagged() {
         val c = converterOf(rows)
-        // 寝+た: the shared prefix is one kana (not searched), and no reading stores 寝た anyway.
+        // 寝+た ends in kana: nothing to read otherwise.
         val neta = c.convert("ねた", limit = 10)
         assertEquals("寝た", neta.candidates[1])
         assertNull(c.otherReading("ねた", neta.spans[1]!!))
-        // Without わがこ in the dictionary there is nothing to find.
-        val bare = converterOf(rows.filter { !it.startsWith("わがこ") })
+        // 子 read し is its cheapest reading here: nothing to find.
+        val cheapShi = converterOf(rows.map { if (it == "こ\t1\t1\t900\t子") "こ\t1\t1\t1500\t子" else it })
+        assertNull(cheapShi.otherReading("わがし", cheapShi.convert("わがし", limit = 10).spans[1]!!))
+        // No other reading of 子 at all.
+        val bare = converterOf(rows.filter { !it.endsWith("\t子") || it.startsWith("し\t") })
         assertNull(bare.otherReading("わがし", bare.convert("わがし", limit = 10).spans[1]!!))
         // A literal or passthrough piece is not a word split.
         assertNull(c.otherReading("わがし", listOf(word(0, 2, "わが", "我が"), Span(2, 3, "し", "し", Span.Kind.LITERAL))))
-    }
-
-    @Test
-    fun theUpstreamReferenceHasNoWalkAndFindsNone() {
-        val c = converterOf(rows, mapped = false)
-        assertNull(c.otherReading("わがし", c.convert("わがし", limit = 10).spans[1]!!))
     }
 }
