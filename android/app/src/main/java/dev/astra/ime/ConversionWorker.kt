@@ -358,9 +358,8 @@ internal class ConversionWorker(
             val outweighed = { phrase: String, leader: String ->
                 external && judge != null && !stale() && OssBackend.contextOutweighs(judge, text, phrase, leader, leftContext, unitsOnly)
             }
-            val held = fromOss?.heldBehind.orEmpty()
             val (arranged, arrangedWords) = learning?.takeIf { arrange }
-                ?.arrange(text, converted, words, fromOss?.contextRanked == true, held = { it in held }, outweighed = outweighed) ?: (converted to words)
+                ?.arrange(text, converted, words, fromOss?.contextRanked == true, outweighed) ?: (converted to words)
             val supplemented = extra.insert(text, arranged, emojiRenderable)
             val supplementedWords = supplemented.source.map { i -> if (i >= 0) arrangedWords.getOrElse(i) { emptyList() } else emptyList() }
             withLiteralChoices(text, supplemented.candidates, supplementedWords)

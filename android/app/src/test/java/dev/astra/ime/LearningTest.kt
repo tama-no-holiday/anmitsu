@@ -162,17 +162,25 @@ class LearningTest {
         assertEquals(listOf("Codexです", "コーデックスです"), arranged.map { it.surface })
     }
 
-    /** 1.0.3: a phrase the ranking holds behind a one-kana particle keeps its place; anything else still goes first. */
+    /**
+     * 1.0.3: a one-kana commit is shorter than [LearningStore.MIN_PHRASE]: its word gets the bonus (the lattice and the
+     * judge weigh it, see OssBackendTest), but no phrase is kept, so the learned order never moves it past the ranking.
+     */
     @Test
-    fun aHeldPhraseKeepsItsPlace() {
+    fun aOneKanaCommitLearnsItsWordButNoPhrase() {
         val s = store()
         s.learn("か", "化", listOf(Word("か", "化")))
+        assertEquals(1, s.historySize) // the word only
+        assertEquals(LearningStore.LATEST_BONUS, s.snapshot().user.bonus("か", "化", standalone = true))
+        assertTrue(java.io.File(temp.root, "phrases.tsv").readText().isEmpty())
         val list = listOf(Candidate("か", "か", 0.0), Candidate("か", "化", 1.0), Candidate("か", "課", 2.0))
-        var asked = 0
-        val held = s.snapshot().arrange("か", list, List(3) { emptyList() }, contextRanked = true, held = { it in setOf("化", "課") }) { _, _ -> asked++; false }
-        assertEquals(listOf("か", "化", "課"), held.first.map { it.surface })
-        assertEquals(0, asked)
-        assertEquals(listOf("化", "か", "課"), s.snapshot().arrange("か", list, List(3) { emptyList() }, contextRanked = true).first.map { it.surface })
+        for (contextRanked in listOf(false, true)) {
+            var asked = 0
+            val arranged = s.snapshot().arrange("か", list, List(3) { emptyList() }, contextRanked) { _, _ -> asked++; true }
+            assertEquals("contextRanked=$contextRanked", listOf("か", "化", "課"), arranged.first.map { it.surface })
+            assertEquals(0, asked)
+        }
+        assertEquals(1, store().historySize) // still no phrase after a restart
     }
 
     // --- Provenance (0.1.31) ----------------------------------------------------------------------

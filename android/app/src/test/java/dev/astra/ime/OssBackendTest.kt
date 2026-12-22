@@ -204,22 +204,17 @@ class OssBackendTest {
             val natural = first("自然", user)
             assertEquals("learned=${user != null}", "か", natural.candidates.first().surface)
             assertEquals("自然 then か: committed text is context, never part of the result", "か", natural.candidates.first().reading)
-            // The particle is the raw candidate here: what it holds back is passed on, so a learned phrase cannot lift it.
-            assertEquals(setOf("化", "課"), natural.heldBehind)
             val automatic = first("自動", user)
             assertEquals("化", automatic.candidates.first().surface)
-            assertTrue("化" !in automatic.heldBehind)
             // Every candidate is kept, only reordered.
             assertEquals(setOf("か", "化", "課"), natural.candidates.map { it.surface }.toSet())
         }
         // Without committed text (context off, or a repaired unit only), the kana is the whole input and learning stands.
         assertEquals("化", first("", learned).candidates.first().surface)
         assertEquals("化", first("自然", learned, external = false).candidates.first().surface)
-        assertTrue(first("", learned).heldBehind.isEmpty())
         // A registered spelling is the user's explicit say: a narrow lead is enough for it.
         val registered = UserWords(2, mapOf("か" to mapOf("化" to 300)), mapOf("か" to listOf(AddedWord("化", 3000, 1))))
         assertEquals("化", first("自然", registered).candidates.first().surface)
-        assertTrue("化" !in first("自然", registered).heldBehind)
         // Longer input is not one kana: 自然 + かい follows the model as before.
         val judgeOf = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { _, _, list -> FloatArray(list.size) { i -> if (list[i] == "化の") 0f else -1f } }
         val run = converterOf("kano", listOf("か\t2\t2\t1000\tか", "か\t1\t1\t3000\t化", "の\t2\t2\t1000\tの"))

@@ -88,16 +88,8 @@ internal object OssBackend {
         zenz: ZenzRanking.Scorer? = null,
     ): List<Candidate>? = convertOrNull(converter, text, limit, correction, zenz)?.candidates
 
-    /**
-     * Candidates with the dictionary words of each one (for learning), in the same order. [heldBehind]: surfaces that a
-     * one-kana particle after committed text ([heldAhead]) keeps behind it, which a learned phrase must not lift past it.
-     */
-    class Converted(
-        val candidates: List<Candidate>,
-        val words: List<List<Word>>,
-        val contextRanked: Boolean = false,
-        val heldBehind: Set<String> = emptySet(),
-    )
+    /** Candidates with the dictionary words of each one (for learning), in the same order. */
+    class Converted(val candidates: List<Candidate>, val words: List<List<Word>>, val contextRanked: Boolean = false)
 
     /**
      * As [candidatesOrNull], with on-device learning: [user] adjusts the dictionary lattice and candidates that use
@@ -141,17 +133,12 @@ internal object OssBackend {
         // Whether the model, not the dictionary, ordered the exact-reading candidates (a failed score keeps the dictionary's).
         val contextRanked = order != null && context
         val kept = ZenzRanking.keepExactLead(order ?: result.candidates.indices.toList(), result.readings, text, result.correctionLeads)
-        // What the particle keeps behind it in the final order: the model did not clearly prefer it, so learning may not either.
-        val particle = kept.indexOfFirst { result.readings[it] == text && particleHeld(text, lattice(it), context) }
-        val heldBehind = if (order == null || particle < 0) emptySet<String>() else kept.drop(particle + 1)
-            .filter { result.readings[it] == text && !registered(it) }.map { result.candidates[it] }.toSet()
         return Converted(
             kept.mapIndexed { rank, i ->
                 Candidate(result.readings[i], result.candidates[i], rank.toDouble(), result.spans[i]?.let(::segments))
             },
             kept.map { result.words[it] },
             contextRanked,
-            heldBehind,
         )
     }
 
@@ -172,7 +159,7 @@ internal object OssBackend {
     }
 
     /** The first rule of [heldAhead]: [spans] are one typed kana as a dictionary word spelled in kana, after committed text. */
-    internal fun particleHeld(text: String, spans: List<Span>?, context: Boolean): Boolean =
+    private fun particleHeld(text: String, spans: List<Span>?, context: Boolean): Boolean =
         context && text.length == 1 && wholeWord(text, spans)?.surface == text
 
     /** The one WORD span covering all of [text], or null (no spans, several, or a literal or passthrough span). */
