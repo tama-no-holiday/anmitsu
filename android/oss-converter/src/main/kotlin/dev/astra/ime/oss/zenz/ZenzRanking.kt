@@ -19,6 +19,9 @@ object ZenzRanking {
      * [contextFirst] (0.1.31, the user's decision): with [hasMeaningfulContext], the candidates reading exactly what was
      * typed are ordered among themselves by the model alone, plus [learned] for a strong learned word; dictionary rank only
      * breaks ties and the rank prior and [contextMargin] no longer apply to them. Corrections keep their places.
+     * [heldMargin] (1.0.3): how many nats the model alone (no rank prior, no learned weight) must prefer a candidate over
+     * one the caller holds against it ([rerank]'s `holds`) for it to go first; off (null) by default. A development
+     * choice, the same size as [contextMargin], not measured on the model.
      */
     data class Weights(
         val perRank: Double = 1.0,
@@ -29,6 +32,7 @@ object ZenzRanking {
         val phraseGap: Double? = null,
         val phraseShift: Double = 0.0,
         val contextFirst: Boolean = false,
+        val heldMargin: Double? = null,
     )
 
     /**
@@ -98,6 +102,12 @@ object ZenzRanking {
         external: Boolean = false,
         /** In [Weights.contextFirst] ordering, which learned words count (explicit choices, registered words). */
         strongLearned: (Int) -> Boolean = learned,
+        /**
+         * Whether candidate `held` stays ahead of candidate `other` unless the model prefers `other` by [Weights.heldMargin]
+         * (e.g. a kana particle against kanji after committed text, a whole word against a split of it). The caller decides
+         * which pairs; nothing is dropped, only the order changes.
+         */
+        holds: (held: Int, other: Int) -> Boolean = { _, _ -> false },
         scorer: Scorer,
     ): List<Int>? {
         require(candidates.size == readings.size)
@@ -141,7 +151,36 @@ object ZenzRanking {
                 logProb.getValue(i) - weights.perEdit * edits.getValue(i) + (if (learned(i)) weights.learned else 0.0)
             }
         }
-        return final + candidates.indices.filter { it !in total }
+        val guarded = weights.heldMargin?.let { m -> heldBack(final, m, holds) { logProb.getValue(it) } } ?: final
+        return guarded + candidates.indices.filter { it !in total }
+    }
+
+    /**
+     * [order] where no candidate precedes one that [holds] it back unless [model] prefers it by [margin] nats. A held-back
+     * candidate waits right behind the last candidate holding it; everything else keeps its relative order.
+     */
+    private fun heldBack(order: List<Int>, margin: Double, holds: (Int, Int) -> Boolean, model: (Int) -> Double): List<Int> {
+        val placed = HashSet<Int>()
+        fun blocked(i: Int) = order.any { h -> h != i && h !in placed && holds(h, i) && model(i) - model(h) < margin }
+        val out = ArrayList<Int>(order.size)
+        val waiting = ArrayList<Int>()
+        for (i in order) {
+            if (blocked(i)) {
+                waiting += i
+                continue
+            }
+            out += i
+            placed += i
+            // Placing one may free waiting ones, in their own order; repeat until none moves.
+            while (true) {
+                val ready = waiting.firstOrNull { !blocked(it) } ?: break
+                waiting.remove(ready)
+                out += ready
+                placed += ready
+            }
+        }
+        // Only a cycle of holds can leave some waiting; they keep their order at the end.
+        return out + waiting
     }
 
     /** Whether [rerank] with these arguments orders exact-reading candidates by the model ([Weights.contextFirst]). */

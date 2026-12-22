@@ -100,21 +100,20 @@ class CommittedContextTest {
 
     @After fun tearDown() { controller?.destroy() }
 
-    private fun tinyConverter(): OssConverter {
+    private fun tinyConverter(
+        rows: List<String> = listOf(
+            "あめ\t1\t1\t3500\t雨", "あめ\t1\t1\t3600\t飴", "かさ\t1\t1\t3500\t傘", "かさ\t1\t1\t3600\t笠", "そら\t1\t1\t3000\t空", "は\t2\t2\t1000\tは",
+            "わたし\t1\t1\t3000\t私", "あなうんさー\t1\t1\t3000\tアナウンサー", "はいしゃ\t1\t1\t3000\t歯医者", "です\t2\t2\t1000\tです",
+            "しかい\t1\t1\t3000\t司会", "しかい\t1\t1\t3100\t視界", "しかい\t1\t1\t3200\t歯科医", "を\t2\t2\t1000\tを", "つとめます\t1\t1\t3000\t務めます",
+        ),
+    ): OssConverter {
         val base = Files.createTempDirectory("context-dictionary")
         val src = Files.createDirectory(base.resolve("mozc"))
         fun write(name: String, lines: List<String>) =
             Files.write(src.resolve(name), lines.joinToString("") { "$it\n" }.toByteArray(Charsets.UTF_8))
         write("id.def", listOf("0 BOS/EOS", "1 名詞", "2 助詞"))
         write("connection_single_column.txt", listOf("3", "0", "100", "900", "0", "300", "-100", "0", "50", "900"))
-        write(
-            "dictionary00.txt",
-            listOf(
-                "あめ\t1\t1\t3500\t雨", "あめ\t1\t1\t3600\t飴", "かさ\t1\t1\t3500\t傘", "かさ\t1\t1\t3600\t笠", "そら\t1\t1\t3000\t空", "は\t2\t2\t1000\tは",
-                "わたし\t1\t1\t3000\t私", "あなうんさー\t1\t1\t3000\tアナウンサー", "はいしゃ\t1\t1\t3000\t歯医者", "です\t2\t2\t1000\tです",
-                "しかい\t1\t1\t3000\t司会", "しかい\t1\t1\t3100\t視界", "しかい\t1\t1\t3200\t歯科医", "を\t2\t2\t1000\tを", "つとめます\t1\t1\t3000\t務めます",
-            ),
-        )
+        write("dictionary00.txt", rows)
         for (i in 1..9) write("dictionary%02d.txt".format(i), emptyList())
         val compiled = base.resolve("compiled")
         OssDictionaryBuilder.build(MozcInputs.fromDirectory(src, includeSuffix = false), compiled)
@@ -1140,6 +1139,49 @@ class CommittedContextTest {
         ime.conversionWorker.submitText("あめ", null, "打った", arrange = false, external = true) { result, _ -> first = result.first().surface }
         pumpUntil { first != null }
         assertEquals(third, first)
+    }
+
+    /**
+     * 1.0.3: 自然 committed, then か typed on its own. か alone: the particle 1900, 化 3100, 課 3300 (a learned 化 leads the
+     * lattice). The spy stands in for the model with invented values: 化 leads か by 1 nat after 自然, by 3 after 自動.
+     */
+    @Test fun oneKanaAfterCommittedTextStaysKanaUnlessTheContextClearlyCallsForKanji() {
+        ime.conversionWorker.useForTests(
+            tinyConverter(listOf("か\t2\t2\t1000\tか", "か\t1\t1\t3000\t化", "か\t1\t1\t3200\t課", "かい\t1\t1\t3000\t貝")),
+            spy,
+        )
+        spy.scoredIn = { context, candidate -> when (candidate) { "化" -> if (context.endsWith("自動")) 0f else -2f; "か" -> -3f; else -6f } }
+        fun ranked(context: String, learning: LearningSnapshot?): List<String> {
+            var result: List<String>? = null
+            ime.conversionWorker.submitText("か", learning, context, arrange = true, external = true) { r, _ -> result = r.map { it.surface } }
+            pumpUntil { result != null }
+            return result!!
+        }
+        assertEquals("か", ranked("自然", null).first())
+        assertEquals("化", ranked("自動", null).first())
+        // か→化 chosen before (an explicit word, LATEST_BONUS): it alone does not overturn a narrow model lead.
+        Learning.store(app).learn("か", "化", listOf(dev.astra.ime.oss.Word("か", "化")))
+        val learned = Learning.store(app).snapshot()
+        val natural = ranked("自然", learned)
+        assertEquals("か", natural.first())
+        assertTrue(natural.toString(), natural.containsAll(listOf("か", "化", "課"))) // nothing dropped
+        assertEquals("化", ranked("自動", learned).first())
+
+        // In a field: 自然 is committed and stays exactly as it was while what follows is typed and ranked again.
+        val e = start("自然")
+        spy.seen.clear()
+        type("か")
+        pumpUntil { spy.seen.any { it.reading == "カ" } }
+        assertEquals("自然", spy.contexts.last())
+        type("い")
+        converted(e, "自然貝")
+        assertTrue(e.composingStart >= "自然".length)
+        confirm(e)
+        assertEquals("自然貝", e.text.toString())
+        val d = start("自動")
+        type("か")
+        converted(d, "自動化")
+        assertEquals(0, e.reads + d.reads)
     }
 
     @Test fun anEmptyContextIsExactlyTheBaseline() {

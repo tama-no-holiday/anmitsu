@@ -165,6 +165,42 @@ class ZenzRankingTest {
         assertNull(ZenzRanking.rerank("x", candidates, List(4) { "x" }, 4) { _, _, _ -> null })
     }
 
+    /** 1.0.3: a held candidate yields only to a clear model lead; learned weight and rank do not count toward it. */
+    @Test
+    fun aHeldCandidateYieldsOnlyToAClearModelLead() {
+        // Dictionary order: 化 (learned) first, the particle か second, 課 third.
+        val candidates = listOf("化", "か", "課")
+        val readings = List(3) { "か" }
+        val holds = { held: Int, other: Int -> held == 1 && other != 1 }
+        fun order(lead: Float, weights: ZenzRanking.Weights, learned: Boolean = false) = ZenzRanking.rerank(
+            "か", candidates, readings, 8, weights.copy(heldMargin = 2.0), external = true, leftContext = "自然",
+            learned = { learned && it == 0 }, holds = holds,
+        ) { _, _, list -> FloatArray(list.size) { i -> when (list[i]) { "化" -> -3f + lead; "か" -> -3f; else -> -9f } } }!!
+        for (weights in listOf(ZenzRanking.Weights(contextFirst = true), ZenzRanking.Weights(contextMargin = 2.0), ZenzRanking.Weights())) {
+            // 化 leads by 1 nat (narrow), learned or not: か goes first; nothing is dropped.
+            assertEquals(weights.toString(), listOf(1, 0, 2), order(1f, weights))
+            assertEquals(weights.toString(), listOf(1, 0, 2), order(1f, weights, learned = true))
+            // 化 leads by 2.5 nats: clear, 化 stays first.
+            assertEquals(weights.toString(), 0, order(2.5f, weights)[0])
+        }
+        // Without the weight the hold does nothing (the default for every caller but the app).
+        val plain = ZenzRanking.rerank("か", candidates, readings, 8, ZenzRanking.Weights(contextFirst = true), external = true,
+            leftContext = "自然", holds = holds) { _, _, list -> FloatArray(list.size) { i -> if (list[i] == "化") -2f else -3f } }!!
+        assertEquals(listOf(0, 1, 2), plain)
+    }
+
+    @Test
+    fun aHeldCandidateDoesNotPullUpCandidatesItDoesNotHold() {
+        // 和菓子 holds the split 我が子 only; the homophone 和賀氏 moves freely by the model.
+        val candidates = listOf("和菓子", "我が子", "和賀氏")
+        val readings = List(3) { "わがし" }
+        val holds = { held: Int, other: Int -> held == 0 && other == 1 }
+        val order = ZenzRanking.rerank("わがし", candidates, readings, 8, ZenzRanking.Weights(heldMargin = 2.0), learned = { it == 1 }, holds = holds) { _, _, list ->
+            FloatArray(list.size) { i -> when (list[i]) { "和菓子" -> -3f; "我が子" -> -2f; else -> 0f } }
+        }!!
+        assertEquals(listOf(2, 0, 1), order)
+    }
+
     private val limits = ZenzRanking.Weights(phraseGap = 3.0, phraseShift = 1.5)
 
     /** Each context answers the leader's lead over the phrase, in nats; the prompts asked are in [asked]. */

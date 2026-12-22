@@ -434,6 +434,49 @@ class OssConverterTest {
         assertEquals("傘の忘れもの", c.convert(text, limit = 10, user = both).candidates.first())
     }
 
+    /**
+     * Device report (1.0.2): わが→我が learned (LearningStore.LATEST_BONUS) turned わがし into 我が子 and pushed 和菓子 second.
+     * Costs here: 和菓子 100+3000 = 3100; 我が+子 100+2000+300+1000 = 3400; with the bonus 1900.
+     */
+    private fun wagashiConverter(): OssConverter {
+        val rows = listOf(
+            "わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "わが\t1\t1\t2100\t吾が", "し\t1\t1\t1000\t子", "こ\t1\t1\t1200\t子",
+        )
+        val dir = temp.root.toPath().resolve("wagashi")
+        val built = temp.root.toPath().resolve("wagashi-out")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(MozcFixture.write(dir, dictionary00 = rows), includeSuffix = true), built)
+        return OssConverter(OssResources.load(built))
+    }
+
+    @Test
+    fun aLearnedShorterWordDoesNotSplitTheWholeWordItSitsIn() {
+        val c = wagashiConverter()
+        val unlearned = c.convert("わがし", limit = 20)
+        assertEquals(listOf("和菓子", "我が子"), unlearned.candidates.take(2))
+        val learned = UserWords(1, mapOf("わが" to mapOf("我が" to 1500)), emptyMap())
+        for (correction in listOf(null, EditPenalties().scaled(2.0))) {
+            val r = c.convert("わがし", limit = 20, correction = correction, user = learned)
+            // The whole word stays first and the learned split comes right after it, aligned as two words.
+            assertEquals(r.candidates.toString(), listOf("和菓子", "我が子"), r.candidates.take(2))
+            assertEquals(listOf(Word("わが", "我が"), Word("し", "子")), r.words[1])
+            assertAligned("わがし", r)
+            // Also inside a longer run: the learned word cannot cut 和菓子 there either.
+            assertEquals("和菓子は", c.convert("わがしは", limit = 20, correction = correction, user = learned).candidates.first())
+        }
+        assertEquals(listOf("和菓子", "我が子"), c.exactCandidates("わがし", learned)!!.candidates.take(2).map { it.surface })
+        // Where no word is cut, the learned word wins as before: わがこ has no whole word, and a homophone swap is free.
+        assertEquals("我が子", c.convert("わがこ", limit = 20, user = learned).candidates.first())
+        val other = UserWords(2, mapOf("わが" to mapOf("吾が" to 1500)), emptyMap())
+        assertEquals("吾が子", c.convert("わがこ", limit = 20, user = other).candidates.first())
+        assertEquals(listOf("和菓子", "吾が子"), c.convert("わがし", limit = 20, user = other).candidates.take(2))
+        // A registered word is the user's explicit say and is never held back.
+        val registered = UserWords(3, mapOf("わが" to mapOf("我が" to 2500)), mapOf("わが" to listOf(AddedWord("我が", 3000, 1))))
+        assertEquals("我が子", c.convert("わがし", limit = 20, user = registered).candidates.first())
+        // A phrase-sized learned word for the whole reading still decides.
+        val whole = UserWords(4, mapOf("わがし" to mapOf("和菓子" to 1500), "わが" to mapOf("我が" to 1500)), emptyMap())
+        assertEquals("和菓子", c.convert("わがし", limit = 20, user = whole).candidates.first())
+    }
+
     @Test
     fun countedWordsFollowTheTypedSpanAndTheKanaRun() {
         val user = UserWords(

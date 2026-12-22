@@ -225,10 +225,11 @@ class OssConverter internal constructor(
     /** [endsInput]: the run's last kana is the last character of the whole input, so correction never deletes it. */
     private fun convertRun(reading: String, correction: EditPenalties?, user: UserWords?, endsInput: Boolean): RunResult =
         runCache.getOrPut(RunKey(reading, correction, user?.version ?: -1, endsInput)) {
-            val exact = lexicon.lattice(reading)
-            user?.let { personalize(exact, reading, it) }
-            val exactPath = bestPath(exact, reading.length)
+            val learned = learnedLattice(reading, user)
+            val exact = learned.graph
+            val exactPath = learned.path
             val fuzzy = if (correction != null && reading.length <= limits.maxCorrectionRunLength) {
+                // Every bonus, like the exact [graph] alternatives come from; the guard below only lets a corrected path lead.
                 FuzzyLattice(lexicon, correction).build(reading, keepLast = endsInput).also { g -> user?.let { personalize(g, reading, it) } }
             } else {
                 null
@@ -262,13 +263,14 @@ class OssConverter internal constructor(
      * not in the dictionary are added (POS and cost from [UserWords]). Upstream nodes are replaced, not mutated.
      * [reading] is one whole kana run, so a node spanning all of it is standalone ([UserWords.counts]).
      */
-    private fun personalize(graph: List<MutableList<MutableList<Node>>>, reading: String, user: UserWords) {
+    private fun personalize(graph: List<MutableList<MutableList<Node>>>, reading: String, user: UserWords, held: Set<Spot> = emptySet()) {
         if (user.isEmpty) return
         for (end in graph.indices) {
             for (list in graph[end]) {
                 for (k in list.indices) {
                     val node = list[k]
                     if (node.key == "EOS" && node.tango == "EOS") continue
+                    if (held.isNotEmpty() && node.spot() in held) continue
                     val bonus = user.bonus(node.key, node.tango, standalone = node.sPos == 0 && node.len.toInt() == reading.length)
                     if (bonus <= 0) continue
                     val cost = node.wcost - bonus
@@ -293,6 +295,54 @@ class OssConverter internal constructor(
                 if (nodes.isNotEmpty()) graph[end].add(nodes.toMutableList())
             }
         }
+    }
+
+    /** Where a dictionary word sits in a lattice: its typed span, reading and surface. */
+    private data class Spot(val start: Int, val length: Int, val key: String, val surface: String)
+
+    private fun Node.spot() = Spot(sPos, len.toInt(), key, tango)
+
+    /**
+     * A personalized lattice and its best path ([learnedLattice]). [graph] keeps every bonus, so alternatives built from
+     * it still price a word held back from [path] as learned.
+     */
+    private class Learned(val graph: List<MutableList<MutableList<Node>>>, val path: List<Node>)
+
+    /**
+     * The lattice of [reading] with [user] applied, and its best path. A learned word may replace a word of the same span
+     * (打っ for 売っ) or join words, but its bonus alone may not cut into a word the plain dictionary path reads whole:
+     * わが→我が learned must not turn 和菓子 into 我が子 for わがし. The best path is then found without that word's bonus
+     * at that spot only (elsewhere it keeps it); alternatives still see the bonus, so the learned split is the restored
+     * word's cheapest split and comes right after it ([segmentVariants]). A phrase learned for the whole reading is what
+     * puts a split first. Registered words are never held back. The plain lattice is built only when the personalized
+     * path uses a learned word, and the path is searched again at most [MAX_HELD_ROUNDS] times.
+     */
+    private fun learnedLattice(reading: String, user: UserWords?): Learned {
+        val graph = lexicon.lattice(reading)
+        if (user == null || user.isEmpty) return Learned(graph, bestPath(graph, reading.length))
+        personalize(graph, reading, user)
+        val path = bestPath(graph, reading.length)
+        fun learned(n: Node) = !user.isRegistered(n.key, n.tango) &&
+            user.bonus(n.key, n.tango, standalone = n.sPos == 0 && n.len.toInt() == reading.length) > 0
+        if (path.none(::learned)) return Learned(graph, path)
+        val plain = bestPath(lexicon.lattice(reading), reading.length)
+        // Offsets strictly inside a word of the plain path: a node starting or ending there cuts that word.
+        val inside = HashSet<Int>()
+        for (w in plain) for (p in w.sPos + 1 until w.sPos + w.len) inside += p
+        fun cutting(p: List<Node>) = p.filter { learned(it) && (it.sPos in inside || it.sPos + it.len in inside) }.map { it.spot() }
+        val held = cutting(path).toHashSet()
+        if (held.isEmpty()) return Learned(graph, path)
+        var kept: List<Node>
+        var round = 0
+        do {
+            val again = lexicon.lattice(reading)
+            personalize(again, reading, user, held)
+            kept = bestPath(again, reading.length)
+            val more = cutting(kept).filter { it !in held }
+            held += more
+        } while (more.isNotEmpty() && ++round < MAX_HELD_ROUNDS)
+        // A path still cutting after the last round is used as found: bounded work wins over a perfect restore.
+        return Learned(graph, kept.ifEmpty { path })
     }
 
     /**
@@ -330,9 +380,7 @@ class OssConverter internal constructor(
         for (run in runs) {
             if (cancelled()) return null
             val reading = text.substring(run.first, run.last + 1)
-            val graph = lexicon.lattice(reading)
-            user?.let { personalize(graph, reading, it) }
-            val path = bestPath(graph, reading.length)
+            val path = learnedLattice(reading, user).path
             if (path.isEmpty()) {
                 unconverted++
                 pieces += null
@@ -368,8 +416,8 @@ class OssConverter internal constructor(
         runs.forEachIndexed { r, range ->
             if (range.first < windowStart) return@forEachIndexed
             val reading = text.substring(range.first, range.last + 1)
-            val graph = lexicon.lattice(reading)
-            user?.let { personalize(graph, reading, it) }
+            // The same lattice the path came from, so a held-back learned word does not price the replacements either.
+            val graph = learnedLattice(reading, user).graph
             val path = pieces[r]!!
             val swaps = path.map { ArrayList<Swap>() }
             val splits = arrayOfNulls<Swap>(path.size)
@@ -742,7 +790,8 @@ class OssConverter internal constructor(
             alternatives(graph[length].flatten().filter { it.sPos == 0 && it.len.toInt() == length }, keys.joinToString(""), typed)
                 .forEach { offer(it.tango, it.key, local(it, 0, 0).toLong(), listOf(Word(it.key, it.tango)), listOf(nodeSpan(it))) }
         }
-        // A one-word replacement is never cheaper than the Viterbi path, so delta >= 0 (up to ties).
+        // A one-word replacement is never cheaper than the Viterbi path, so delta >= 0 (up to ties), except where
+        // [learnedLattice] held a learned word back from the path: its split may cost less and then comes first here.
         return scored.entries.sortedBy { it.value.cost }
             .map { Variant(it.key, it.value.reading, it.value.cost - total, it.value.words, it.value.spans) }
     }
@@ -819,6 +868,8 @@ class OssConverter internal constructor(
         const val MAX_PAIR_WORDS = 4
         const val MAX_PAIR_PATH_WORDS = 12
         const val RUN_CACHE_SIZE = 64
+        /** Extra lattices [learnedLattice] may build after the first held-back word: bounds the work per run. */
+        const val MAX_HELD_ROUNDS = 2
         const val MAX_COMPLETION_PREFIX = 24
         /** Trie nodes one completion lookup may visit: breadth first, so shorter words are found first. */
         const val COMPLETION_NODES = 5_000

@@ -32,13 +32,16 @@ class UserWords(
 
     fun hasBonus(word: Word): Boolean = bonus(word.reading, word.surface) > 0
 
+    /** Whether the user registered [surface] for [reading] by hand (an addition), as opposed to having chosen it once. */
+    fun isRegistered(reading: String, surface: String): Boolean = additions[reading]?.any { it.surface == surface } == true
+
     /**
      * Whether a learned word may count where it was placed. A one-kana reading counts only [standalone] (its typed span
      * is the whole kana run: typed alone, or a 区切り part of one kana) or when the user registered it: two learned
      * one-kana words (か→化, さ→差) together would otherwise outbid a longer dictionary word (かさ→傘) in a longer run.
      */
     fun counts(reading: String, surface: String, standalone: Boolean): Boolean =
-        standalone || reading.length > 1 || additions[reading]?.any { it.surface == surface } == true
+        standalone || reading.length > 1 || isRegistered(reading, surface)
 
     /** [bonus] where [counts] allows it, else 0. */
     fun bonus(reading: String, surface: String, standalone: Boolean): Int =

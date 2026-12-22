@@ -117,9 +117,15 @@ internal object OssBackend {
             val counted = { i: Int -> (user ?: UserWords.EMPTY).countedWords(text, result.words[i], result.spans[i]) }
             val learned = { i: Int -> user != null && counted(i).any { user.hasBonus(it) } }
             val strongLearned = { i: Int -> counted(i).any(strong) }
+            val registered = { i: Int -> user != null && counted(i).any { user.isRegistered(it.reading, it.surface) } }
+            val context = ZenzRanking.contextRanks(RANKING, external, leftContext)
+            val holds = { held: Int, other: Int ->
+                held != other && result.readings[held] == text && result.readings[other] == text && !registered(other) &&
+                    heldAhead(text, result.spans[held], result.spans[other], held < other, context)
+            }
             ZenzRanking.rerank(
                 text, result.candidates, result.readings, ZENZ_SCORED, RANKING, head, learned = learned, leftContext = leftContext,
-                external = external, strongLearned = strongLearned, scorer = scorer,
+                external = external, strongLearned = strongLearned, holds = holds, scorer = scorer,
             )
         }
         // Whether the model, not the dictionary, ordered the exact-reading candidates (a failed score keeps the dictionary's).
@@ -134,6 +140,21 @@ internal object OssBackend {
         )
     }
 
+    /**
+     * Whether a candidate spelled [held] stays ahead of one spelled [other] (both reading exactly [text]) unless the model
+     * alone prefers [other] by [ZenzRanking.Weights.heldMargin]; signals from the lattice only, no word lists:
+     * - after committed text ([context]), one typed kana that the dictionary has as a word spelled in kana (か, は, の: what
+     *   can follow a word as a particle) against every other spelling, so neither a narrow model lead nor a learned
+     *   one-kana word turns 自然 + か into 自然化, while a clear lead (自動 + か) still does. Without committed text the
+     *   kana is a whole input and learning stands (か→化 learned gives 化).
+     * - a single dictionary word for the whole input against a split of the same reading the dictionary ranks behind it
+     *   ([heldFirst]): 和菓子 before 我が子 for わがし. Homophones of one word compete freely.
+     */
+    internal fun heldAhead(text: String, held: List<Span>?, other: List<Span>?, heldFirst: Boolean, context: Boolean): Boolean {
+        val whole = held?.singleOrNull()?.takeIf { it.kind == Span.Kind.WORD && it.typedStart == 0 && it.typedEnd == text.length } ?: return false
+        if (context && text.length == 1 && whole.surface == text) return true
+        return heldFirst && (other?.count { it.kind == Span.Kind.WORD } ?: 0) >= 2
+    }
 
     /** Whether the text before the cursor argues against a learned [phrase] and for [leader]; see [ZenzRanking.contextOutweighs]. */
     fun contextOutweighs(zenz: ZenzRanking.Scorer, text: String, phrase: String, leader: String, leftContext: String, unitsOnly: String): Boolean =
@@ -173,9 +194,10 @@ internal object OssBackend {
      * The shipped weights. With meaningful committed context the model orders the exact-reading candidates
      * ([ZenzRanking.Weights.contextFirst], the user's decision of 2026-11-02, reports/ranking-learning-0.1.31.md); `margin2`
      * (data/context-holdout/protocol.md) remains only for context without a letter. The phrase limits come from
-     * data/context-learning-diag.tsv, a small diagnostic set, not from that holdout.
+     * data/context-learning-diag.tsv, a small diagnostic set, not from that holdout. `heldMargin` ([heldAhead]) reuses the
+     * size of `contextMargin`; it was not measured on the model.
      */
-    private val RANKING = ZenzRanking.Weights(contextMargin = 2.0, phraseGap = 3.0, phraseShift = 1.5, contextFirst = true)
+    private val RANKING = ZenzRanking.Weights(contextMargin = 2.0, phraseGap = 3.0, phraseShift = 1.5, contextFirst = true, heldMargin = 2.0)
 
     internal fun sha256(buffer: ByteBuffer): String {
         val digest = MessageDigest.getInstance("SHA-256")

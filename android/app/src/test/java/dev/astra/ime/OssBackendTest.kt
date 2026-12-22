@@ -170,6 +170,99 @@ class OssBackendTest {
         assertEquals("化の", OssBackend.convertOrNull(converter, "かの", 10, zenz = judge, user = registered)!!.candidates.first().surface)
     }
 
+    /** A converter over [rows] with this file's tiny matrix (0 BOS/EOS, 1 noun, 2 particle). */
+    private fun converterOf(name: String, rows: List<String>): OssConverter {
+        val src = temp.newFolder(name).toPath()
+        fun write(file: String, lines: List<String>) =
+            Files.write(src.resolve(file), lines.joinToString("") { "$it\n" }.toByteArray(Charsets.UTF_8))
+        write("id.def", listOf("0 BOS/EOS", "1 名詞", "2 助詞"))
+        write("connection_single_column.txt", listOf("3", "0", "100", "900", "0", "300", "-100", "0", "50", "900"))
+        write("dictionary00.txt", rows)
+        for (i in 1..9) write("dictionary%02d.txt".format(i), emptyList())
+        val out = temp.root.toPath().resolve("$name-compiled")
+        OssDictionaryBuilder.build(MozcInputs.fromDirectory(src, includeSuffix = false), out)
+        return OssConverter(OssResources.load(out))
+    }
+
+    /**
+     * 1.0.3: one kana typed after committed text. か alone: the particle 1900 (BOS→particle 900), 化 3100, 課 3300; a
+     * learned 化 (1500) leads the lattice. The model's lead for 化 decides only when clear (OssBackend.RANKING heldMargin).
+     */
+    @Test
+    fun oneKanaAfterCommittedTextStaysKanaUnlessTheModelClearlyPrefersKanji() {
+        val converter = converterOf("ka", listOf("か\t2\t2\t1000\tか", "か\t1\t1\t3000\t化", "か\t1\t1\t3200\t課"))
+        // Stands in for zenz: 化 leads か by 1 nat after 自然 (narrow) and by 3 after 自動 (clear). Not measured model values.
+        val judge = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { context, _, list ->
+            FloatArray(list.size) { i -> when (list[i]) { "化" -> if (context.endsWith("自動")) 0f else -2f; "か" -> -3f; else -6f } }
+        }
+        val learned = UserWords(1, mapOf("か" to mapOf("化" to 1500)), emptyMap())
+        val strong = { w: Word -> w == Word("か", "化") }
+        fun first(context: String, user: UserWords? = null, external: Boolean = context.isNotEmpty()) =
+            OssBackend.convertOrNull(converter, "か", 10, zenz = judge, user = user, leftContext = context, external = external, strong = strong)!!
+        assertEquals("化", converter.convert("か", 10, user = learned).candidates.first()) // the lattice alone, learned
+        for (user in listOf(null, learned)) {
+            val natural = first("自然", user)
+            assertEquals("learned=${user != null}", "か", natural.candidates.first().surface)
+            assertEquals("自然 then か: committed text is context, never part of the result", "か", natural.candidates.first().reading)
+            assertEquals("化", first("自動", user).candidates.first().surface)
+            // Every candidate is kept, only reordered.
+            assertEquals(setOf("か", "化", "課"), natural.candidates.map { it.surface }.toSet())
+        }
+        // Without committed text (context off, or a repaired unit only), the kana is the whole input and learning stands.
+        assertEquals("化", first("", learned).candidates.first().surface)
+        assertEquals("化", first("自然", learned, external = false).candidates.first().surface)
+        // A registered spelling is the user's explicit say: a narrow lead is enough for it.
+        val registered = UserWords(2, mapOf("か" to mapOf("化" to 300)), mapOf("か" to listOf(AddedWord("化", 3000, 1))))
+        assertEquals("化", first("自然", registered).candidates.first().surface)
+        // Longer input is not one kana: 自然 + かい follows the model as before.
+        val judgeOf = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { _, _, list -> FloatArray(list.size) { i -> if (list[i] == "化の") 0f else -1f } }
+        val run = converterOf("kano", listOf("か\t2\t2\t1000\tか", "か\t1\t1\t3000\t化", "の\t2\t2\t1000\tの"))
+        val longer = OssBackend.convertOrNull(run, "かの", 10, zenz = judgeOf, leftContext = "自然", external = true)!!
+        assertEquals("化の", longer.candidates.first().surface)
+    }
+
+    /** 1.0.3: 和菓子 3100 against 我が+子 3400 (1900 with わが→我が learned); see OssConverterTest for the lattice side. */
+    @Test
+    fun aWholeWordYieldsToASplitOnlyOnAClearModelLead() {
+        val converter = converterOf("wagashi", listOf("わがし\t1\t1\t3000\t和菓子", "わが\t1\t1\t2000\t我が", "し\t1\t1\t1000\t子"))
+        val learned = UserWords(1, mapOf("わが" to mapOf("我が" to 1500)), emptyMap())
+        val strong = { w: Word -> w == Word("わが", "我が") }
+        fun judge(lead: Float) = dev.astra.ime.oss.zenz.ZenzRanking.Scorer { _, _, list ->
+            FloatArray(list.size) { i -> when (list[i]) { "我が子" -> -3f + lead; "和菓子" -> -3f; else -9f } }
+        }
+        fun firstTwo(lead: Float, user: UserWords?, context: String = "") = OssBackend.convertOrNull(
+            converter, "わがし", 10, zenz = judge(lead), user = user, leftContext = context, external = context.isNotEmpty(), strong = strong,
+        )!!.candidates.take(2).map { it.surface }
+        // No AI: the dictionary, learned or not.
+        for (user in listOf(null, learned)) {
+            assertEquals(listOf("和菓子", "我が子"), OssBackend.convertOrNull(converter, "わがし", 10, user = user)!!.candidates.take(2).map { it.surface })
+        }
+        for (context in listOf("", "おやつに")) {
+            for (user in listOf(null, learned)) {
+                // A narrow lead (1 nat), even with the learned weight on top: the whole word stays first.
+                assertEquals("context=$context learned=${user != null}", listOf("和菓子", "我が子"), firstTwo(1f, user, context))
+                // A clear lead (3 nats) moves the split first.
+                assertEquals("context=$context learned=${user != null}", listOf("我が子", "和菓子"), firstTwo(3f, user, context))
+            }
+        }
+    }
+
+    @Test
+    fun heldAheadUsesOnlyLatticeSignals() {
+        fun word(s: Int, e: Int, r: String, w: String) = dev.astra.ime.oss.Span(s, e, r, w, dev.astra.ime.oss.Span.Kind.WORD)
+        val kana = listOf(word(0, 1, "か", "か"))
+        val kanji = listOf(word(0, 1, "か", "化"))
+        assertTrue(OssBackend.heldAhead("か", kana, kanji, heldFirst = false, context = true))
+        assertTrue(!OssBackend.heldAhead("か", kana, kanji, heldFirst = true, context = false))
+        assertTrue(!OssBackend.heldAhead("か", kanji, kana, heldFirst = true, context = true)) // only a kana spelling is held
+        assertTrue(!OssBackend.heldAhead("か", null, kanji, heldFirst = true, context = true)) // the raw candidate has no word
+        val whole = listOf(word(0, 3, "わがし", "和菓子"))
+        val split = listOf(word(0, 2, "わが", "我が"), word(2, 3, "し", "子"))
+        assertTrue(OssBackend.heldAhead("わがし", whole, split, heldFirst = true, context = false))
+        assertTrue(!OssBackend.heldAhead("わがし", whole, split, heldFirst = false, context = true)) // the dictionary preferred the split
+        assertTrue(!OssBackend.heldAhead("わがし", whole, listOf(word(0, 3, "わがし", "和賀氏")), heldFirst = true, context = true)) // homophones compete
+    }
+
     @Test
     fun nonOkStatusFallsBackToCore() {
         val converter = OssConverter(OssResources.load(compiled))
